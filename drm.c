@@ -220,6 +220,68 @@ static TileInfo read_tile_info(int fd, uint32_t conn_id) {
   return info;
 }
 
+/* The connector's "panel orientation" says how the content has to be turned to
+ * show upright. drm core publishes it as an immutable enum; the kernel command
+ * line (video=DSI-1:panel_orientation=...) overrides the value the driver read
+ * from the firmware. */
+static int read_panel_rotation(int fd, uint32_t conn_id) {
+  int rotation = SPLASH_ROTATE_NONE;
+  drmModeObjectProperties *props =
+    drmModeObjectGetProperties(fd, conn_id, DRM_MODE_OBJECT_CONNECTOR);
+  if (!props) return rotation;
+  for (uint32_t i = 0; i < props->count_props; i++) {
+    drmModePropertyRes *p = drmModeGetProperty(fd, props->props[i]);
+    if (!p) continue;
+    if (strcmp(p->name, "panel orientation") == 0) {
+      const char *value = NULL;
+      for (int e = 0; e < p->count_enums; e++) {
+        if ((uint64_t)p->enums[e].value == props->prop_values[i]) {
+          value = p->enums[e].name;
+          break;
+        }
+      }
+      if (value) {
+        if (strcmp(value, "Right Side Up") == 0) rotation = SPLASH_ROTATE_CW;
+        else if (strcmp(value, "Left Side Up") == 0) rotation = SPLASH_ROTATE_CCW;
+        else if (strcmp(value, "Upside Down") == 0) rotation = SPLASH_ROTATE_180;
+      }
+      drmModeFreeProperty(p);
+      break;
+    }
+    drmModeFreeProperty(p);
+  }
+  drmModeFreeObjectProperties(props);
+  return rotation;
+}
+
+void drm_print_rotations(void) {
+  for (int card = 0; card < MAX_CARDS; card++) {
+    char node[32];
+    snprintf(node, sizeof(node), "/dev/dri/card%d", card);
+    int fd = open(node, O_RDWR | O_CLOEXEC);
+    if (fd < 0) continue;
+    drmModeRes *res = drmModeGetResources(fd);
+    if (!res) {
+      close(fd);
+      continue;
+    }
+    for (int i = 0; i < res->count_connectors; i++) {
+      drmModeConnector *conn = drmModeGetConnector(fd, res->connectors[i]);
+      if (!conn) continue;
+      if (conn->connection == DRM_MODE_CONNECTED && conn->count_modes > 0) {
+        int transform = splash_output_transform(read_panel_rotation(fd, conn->connector_id));
+        if (transform != 0) {
+          printf("%s-%u\t%d\n", drmModeGetConnectorTypeName(conn->connector_type),
+                 conn->connector_type_id, transform);
+        }
+      }
+      drmModeFreeConnector(conn);
+    }
+    drmModeFreeResources(res);
+    close(fd);
+  }
+}
+
 typedef struct {
   drmModeConnector *conn;
   drmModeModeInfo mode;
@@ -447,6 +509,24 @@ static int probe_card_outputs(DrmState *drm, int card_idx, int fd, drmModeRes *r
     out->is_internal = (cand->conn->connector_type == DRM_MODE_CONNECTOR_eDP ||
                         cand->conn->connector_type == DRM_MODE_CONNECTOR_DSI ||
                         cand->conn->connector_type == DRM_MODE_CONNECTOR_LVDS);
+    out->rotation = read_panel_rotation(fd, out->conn_id);
+    /* An internal panel whose driver reports no orientation (or the wrong one)
+     * can be forced with OMARCHY_SPLASH_ROTATION=cw|ccw|180|normal. */
+    int forced_rotation = splash_rotation_from_name(getenv("OMARCHY_SPLASH_ROTATION"));
+    if (out->is_internal && forced_rotation >= 0) out->rotation = forced_rotation;
+    out->rot_w = out->mode_w;
+    out->rot_h = out->mode_h;
+    if (out->rotation == SPLASH_ROTATE_CW || out->rotation == SPLASH_ROTATE_CCW) {
+      out->rot_w = out->mode_h;
+      out->rot_h = out->mode_w;
+    }
+    if (out->rotation != SPLASH_ROTATE_NONE) {
+      fprintf(stderr, "omarchy-splashd: %s %ux%u panel, composing %ux%u and rotating %s\n",
+              drmModeGetConnectorTypeName(cand->conn->connector_type),
+              out->mode_w, out->mode_h, out->rot_w, out->rot_h,
+              out->rotation == SPLASH_ROTATE_CW ? "clockwise" :
+              out->rotation == SPLASH_ROTATE_CCW ? "counter-clockwise" : "180 degrees");
+    }
     out->tile_group_id = cand->tile.valid ? cand->tile.group_id : 0;
     out->tile_whole_panel = cand->whole_tile_panel;
     memcpy(out->mode_storage, &cand->mode, sizeof(cand->mode));
@@ -465,6 +545,16 @@ static int probe_card_outputs(DrmState *drm, int card_idx, int fd, drmModeRes *r
                       out->bufs[0].size, out->bufs[0].map);
       }
       continue;
+    }
+
+    if (out->rotation != SPLASH_ROTATE_NONE) {
+      out->rot_map = calloc((size_t)out->rot_w * out->rot_h, sizeof(uint32_t));
+      if (!out->rot_map) {
+        /* Without the scratch frame the UI still shows, just unrotated. */
+        out->rotation = SPLASH_ROTATE_NONE;
+        out->rot_w = out->mode_w;
+        out->rot_h = out->mode_h;
+      }
     }
 
     drm->output_count++;
@@ -551,6 +641,7 @@ static void remove_card_by_index(DrmState *drm, int card_idx) {
           munmap(out->bufs[b].map, out->bufs[b].size);
         }
       }
+      free(out->rot_map);
       if (i + 1 < drm->output_count) {
         memmove(&drm->outputs[i], &drm->outputs[i + 1],
                 (size_t)(drm->output_count - i - 1) * sizeof(DrmOutput));
@@ -586,9 +677,22 @@ bool drm_present(DrmState *drm, Renderer *r, const SplashState *state) {
     int next = out->front ^ 1;
     int stride_px = (int)(out->bufs[next].pitch / 4);
 
-    renderer_draw(r, out->bufs[next].map, (int)out->mode_w, (int)out->mode_h,
-                  stride_px, out->scale, state, i == 0,
-                  &out->eye_rect, &out->layout_rect);
+    if (out->rotation != SPLASH_ROTATE_NONE && out->rot_map) {
+      /* Compose in the orientation the UI is laid out for, then turn it into
+       * the panel's native scanout orientation. The eye/layout rects stay in
+       * the composed (logical) coordinates the input handlers use. */
+      renderer_draw(r, out->rot_map, (int)out->rot_w, (int)out->rot_h,
+                    (int)out->rot_w, out->scale, state, i == 0,
+                    &out->eye_rect, &out->layout_rect);
+      splash_rotate_blit(out->bufs[next].map, stride_px,
+                         (int)out->mode_w, (int)out->mode_h,
+                         out->rot_map, (int)out->rot_w,
+                         (int)out->rot_w, (int)out->rot_h, out->rotation);
+    } else {
+      renderer_draw(r, out->bufs[next].map, (int)out->mode_w, (int)out->mode_h,
+                    stride_px, out->scale, state, i == 0,
+                    &out->eye_rect, &out->layout_rect);
+    }
 
     drmModeModeInfo mode;
     memcpy(&mode, out->mode_storage, sizeof(mode));
@@ -682,6 +786,7 @@ bool drm_reprobe_card(DrmState *drm, dev_t devnum, const char *devnode) {
       free_dumb_buf(out->fd, out->bufs[b].fb_id, out->bufs[b].handle,
                     out->bufs[b].size, out->bufs[b].map);
     }
+    free(out->rot_map);
     if (i + 1 < drm->output_count) {
       memmove(&drm->outputs[i], &drm->outputs[i + 1],
               (size_t)(drm->output_count - i - 1) * sizeof(DrmOutput));
@@ -714,6 +819,8 @@ void drm_shutdown(DrmState *drm, bool restore_vt) {
         free_dumb_buf(out->fd, out->bufs[b].fb_id, out->bufs[b].handle,
                       out->bufs[b].size, out->bufs[b].map);
       }
+      free(out->rot_map);
+      out->rot_map = NULL;
     }
   } else {
     /* Fast graphical handoff: detach the scanning-out framebuffer via CLOSEFB

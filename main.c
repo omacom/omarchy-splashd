@@ -401,12 +401,17 @@ static void cb_next_layout(void *ctx) {
   app->dirty = true;
 }
 
+static void output_logical_size(const DrmOutput *out, double *w, double *h) {
+  *w = (double)(out->rot_w ? out->rot_w : out->mode_w) / out->scale;
+  *h = (double)(out->rot_h ? out->rot_h : out->mode_h) / out->scale;
+}
+
 static void cb_pointer_move(void *ctx, double dx, double dy) {
   App *app = ctx;
   if (app->ui.phase != PHASE_PASSWORD || app->drm.output_count <= 0) return;
   DrmOutput *out = &app->drm.outputs[0];
-  double lw = (double)out->mode_w / out->scale;
-  double lh = (double)out->mode_h / out->scale;
+  double lw, lh;
+  output_logical_size(out, &lw, &lh);
   if (!app->ui.pointer_centered) {
     app->ui.pointer_x = lw * 0.5;
     app->ui.pointer_y = lh * 0.5;
@@ -427,10 +432,11 @@ static void cb_pointer_move_abs(void *ctx, double nx, double ny) {
   App *app = ctx;
   if (app->ui.phase != PHASE_PASSWORD || app->drm.output_count <= 0) return;
   DrmOutput *out = &app->drm.outputs[0];
-  double lw = (double)out->mode_w / out->scale;
-  double lh = (double)out->mode_h / out->scale;
-  double x = nx * lw;
-  double y = ny * lh;
+  double lw, lh, lx, ly;
+  output_logical_size(out, &lw, &lh);
+  splash_input_to_logical(out->rotation, nx, ny, &lx, &ly);
+  double x = lx * lw;
+  double y = ly * lh;
   if (x < 0) x = 0;
   if (y < 0) y = 0;
   if (x > lw - 1) x = lw - 1;
@@ -474,9 +480,10 @@ static void cb_touch_tap(void *ctx, double nx, double ny) {
       break;
     }
   }
-  double lw = (double)target->mode_w / target->scale;
-  double lh = (double)target->mode_h / target->scale;
-  handle_hit_output(app, target, nx * lw, ny * lh);
+  double lw, lh, lx, ly;
+  output_logical_size(target, &lw, &lh);
+  splash_input_to_logical(target->rotation, nx, ny, &lx, &ly);
+  handle_hit_output(app, target, lx * lw, ly * lh);
 }
 
 static void cb_power_button(void *ctx) {
@@ -525,6 +532,7 @@ static int run_preview(int argc, char **argv) {
   const char *msg = "";
   const char *colors_path = NULL;
   bool revealed = false, failed = false, cursor = false, flash = false;
+  int rotation = SPLASH_ROTATE_NONE;
 
   for (int i = 2; i < argc; i++) {
     if (strcmp(argv[i], "--phase") == 0 && i + 1 < argc) phase_str = argv[++i];
@@ -537,6 +545,13 @@ static int run_preview(int argc, char **argv) {
     else if (strcmp(argv[i], "--variants") == 0 && i + 1 < argc) variants = argv[++i];
     else if (strcmp(argv[i], "--message") == 0 && i + 1 < argc) msg = argv[++i];
     else if (strcmp(argv[i], "--colors") == 0 && i + 1 < argc) colors_path = argv[++i];
+    else if (strcmp(argv[i], "--rotate") == 0 && i + 1 < argc) {
+      rotation = splash_rotation_from_name(argv[++i]);
+      if (rotation < 0) {
+        fprintf(stderr, "omarchy-splashd: --rotate wants none, cw, ccw or 180\n");
+        return 1;
+      }
+    }
     else if (strcmp(argv[i], "--progress") == 0 && i + 1 < argc) i++;
     else if (strcmp(argv[i], "--revealed") == 0) revealed = true;
     else if (strcmp(argv[i], "--failed") == 0) failed = true;
@@ -545,7 +560,7 @@ static int run_preview(int argc, char **argv) {
   }
 
   if (!out_path) {
-    fprintf(stderr, "usage: omarchy-splashd --render-preview --out file.ppm [options]\n");
+    fprintf(stderr, "usage: omarchy-splashd --render-preview --out file.ppm [--rotate cw|ccw|180] [options]\n");
     return 1;
   }
 
@@ -574,7 +589,24 @@ static int run_preview(int argc, char **argv) {
   if (!r || !buf) return 1;
 
   renderer_draw(r, buf, w, h, w, scale, &ui, true, NULL, NULL);
-  bool ok = renderer_write_ppm(out_path, buf, w, h);
+
+  int dw = w, dh = h;
+  if (rotation == SPLASH_ROTATE_CW || rotation == SPLASH_ROTATE_CCW) {
+    dw = h;
+    dh = w;
+  }
+  uint32_t *out = buf;
+  if (rotation != SPLASH_ROTATE_NONE) {
+    out = calloc((size_t)dw * (size_t)dh, sizeof(uint32_t));
+    if (!out) {
+      free(buf);
+      renderer_destroy(r);
+      return 1;
+    }
+    splash_rotate_blit(out, dw, dw, dh, buf, w, w, h, rotation);
+  }
+  bool ok = renderer_write_ppm(out_path, out, dw, dh);
+  if (out != buf) free(out);
   free(buf);
   renderer_destroy(r);
   return ok ? 0 : 1;
@@ -651,6 +683,10 @@ static void cleanup_app(App *app, bool restore_vt) {
 int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "--render-preview") == 0) {
     return run_preview(argc, argv);
+  }
+  if (argc >= 2 && strcmp(argv[1], "--print-rotation") == 0) {
+    drm_print_rotations();
+    return 0;
   }
 
   signal(SIGPIPE, SIG_IGN);

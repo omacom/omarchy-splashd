@@ -1,2 +1,3 @@
 omarchy-splashd
 *.o
+tests/rotate_test

@@ -79,6 +79,40 @@ Color color_from_hex(const char *hex, Color fallback);
 void splash_colors_defaults(SplashColors *c);
 void splash_colors_load(SplashColors *c, const char *path);
 
+/* Rotation applied to the composed UI so a panel whose native scanout
+ * orientation is not the UI's orientation shows it upright. The direction is
+ * the one the content is turned by, matching Plymouth and wlroots:
+ * "Right Side Up" turns the content clockwise. */
+typedef enum {
+  SPLASH_ROTATE_NONE = 0,
+  SPLASH_ROTATE_CW = 1,   /* 90 degrees clockwise */
+  SPLASH_ROTATE_180 = 2,
+  SPLASH_ROTATE_CCW = 3,  /* 90 degrees counter-clockwise */
+} SplashRotation;
+
+/* Parse none/normal, cw/90, ccw/270, 180; -1 when the name is unknown. */
+int splash_rotation_from_name(const char *name);
+
+/* The wl_output transform (0-3) that shows content upright on a panel whose
+ * native orientation needs the given content rotation. It is the inverse turn:
+ * "Right Side Up" (content clockwise) is WL_OUTPUT_TRANSFORM_270, as wlroots
+ * and Plymouth apply it. */
+int splash_output_transform(int rotation);
+
+/* Print connected outputs whose panel reports a non-normal orientation as
+ * "NAME<TAB>TRANSFORM", for a compositor to apply. */
+void drm_print_rotations(void);
+
+/* Map normalized absolute input (panel-native axes) into the normalized
+ * logical frame the UI is composed in. */
+void splash_input_to_logical(int rotation, double nx, double ny, double *lx, double *ly);
+
+/* Rotate src (src_w x src_h) into an upright dst of the swapped dimensions.
+ * Strides are in pixels and may exceed the width. */
+void splash_rotate_blit(uint32_t *dst, int dst_stride, int dst_w, int dst_h,
+                        const uint32_t *src, int src_stride,
+                        int src_w, int src_h, int rotation);
+
 /* Renderer */
 typedef struct Renderer Renderer;
 Renderer *renderer_create(const char *font_path);
@@ -97,6 +131,10 @@ typedef struct DrmOutput {
   uint32_t mode_w;
   uint32_t mode_h;
   int scale;
+  int rotation;     /* SplashRotation from the connector's panel orientation */
+  uint32_t rot_w;   /* composed/logical width: mode_h when rotated 90/270 */
+  uint32_t rot_h;
+  uint32_t *rot_map;
   bool is_internal;
   uint32_t tile_group_id;
   bool tile_whole_panel;
