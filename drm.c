@@ -588,7 +588,7 @@ bool drm_present(DrmState *drm, Renderer *r, const SplashState *state) {
 
     renderer_draw(r, out->bufs[next].map, (int)out->mode_w, (int)out->mode_h,
                   stride_px, out->scale, state, i == 0,
-                  &out->eye_rect, &out->layout_rect);
+                  &out->eye_rect, &out->layout_rect, &out->field_rect);
 
     drmModeModeInfo mode;
     memcpy(&mode, out->mode_storage, sizeof(mode));

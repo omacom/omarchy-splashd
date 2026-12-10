@@ -67,9 +67,64 @@ typedef struct {
   double pointer_y;
   uint64_t pointer_hide_ms;
 
+  /* On-screen touch keyboard state */
+  bool keyboard_visible;
+  bool keyboard_shift;
+  bool keyboard_symbols;
+
   /* Current time in monotonic ms */
   uint64_t now_ms;
 } SplashState;
+
+/* On-screen touch keyboard */
+#define TOUCH_KBD_MAX_KEYS 64
+
+typedef enum {
+  KBD_KEY_CHAR = 0,
+  KBD_KEY_SHIFT,
+  KBD_KEY_BACKSPACE,
+  KBD_KEY_SYMBOLS,
+  KBD_KEY_HIDE,
+  KBD_KEY_SPACE,
+  KBD_KEY_ENTER,
+} TouchKeyKind;
+
+typedef struct {
+  TouchKeyKind kind;
+  const char *label;
+  const char *text;
+  Rect rect;
+  bool active;
+  bool accent;
+} TouchKey;
+
+typedef struct {
+  Rect panel;
+  double key_radius;
+  double key_height;
+  TouchKey keys[TOUCH_KBD_MAX_KEYS];
+  int key_count;
+} TouchKeyboardLayout;
+
+typedef struct {
+  void (*on_append)(void *ctx, const char *utf8);
+  void (*on_remove_last)(void *ctx);
+  void (*on_submit)(void *ctx);
+  void (*on_toggle_reveal)(void *ctx);
+  void (*on_next_layout)(void *ctx);
+  void (*on_state_changed)(void *ctx, bool hide_pointer, bool touch_reveal);
+} TouchKbdActions;
+
+void touch_kbd_layout(TouchKeyboardLayout *out, double lw, double lh,
+                      bool shifted, bool symbols);
+const TouchKey *touch_kbd_hit_test(const TouchKeyboardLayout *layout,
+                                   double lx, double ly);
+void touch_kbd_close(SplashState *state);
+void touch_kbd_set_phase(SplashState *state, SplashPhase phase);
+bool touch_kbd_handle_hit(SplashState *state, double lw, double lh,
+                          Rect eye_rect, Rect layout_rect, Rect field_rect,
+                          double lx, double ly, bool is_touch,
+                          const TouchKbdActions *actions, void *ctx);
 
 /* Monotonic time in milliseconds */
 uint64_t now_ms(void);
@@ -85,7 +140,8 @@ Renderer *renderer_create(const char *font_path);
 void renderer_destroy(Renderer *r);
 void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
                    int stride_px, int scale, const SplashState *state,
-                   bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect);
+                   bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect,
+                   Rect *out_field_rect);
 bool renderer_write_ppm(const char *path, const uint32_t *pixels, int width, int height);
 
 /* DRM multi-GPU output manager */
@@ -113,6 +169,7 @@ typedef struct DrmOutput {
   bool mode_set;
   Rect eye_rect;
   Rect layout_rect;
+  Rect field_rect;
 } DrmOutput;
 
 typedef struct DrmState {

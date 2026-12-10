@@ -576,9 +576,115 @@ void renderer_destroy(Renderer *r) {
   free(r);
 }
 
+static int pick_key_font_px(Renderer *r, const TouchKey *key, int scale) {
+  double s = (double)scale;
+  bool is_single = (key->label[0] != '\0' && key->label[1] == '\0');
+  double ratio = is_single ? 0.46 : 0.36;
+  double max_logical = is_single ? 24.0 : 18.0;
+  int px = (int)lround(clampd(key->rect.h * ratio, 9.0, max_logical) * s);
+  double hpad = clampd(key->rect.w * 0.10, 3.0, 10.0);
+  double max_w = fmax(4.0, (key->rect.w - 2.0 * hpad) * s);
+  int min_px = (int)lround(8.0 * s);
+  if (min_px < 8) min_px = 8;
+
+  while (px > min_px && measure_text_px(r, key->label, px) > max_w) {
+    px--;
+  }
+  return px;
+}
+
+static void draw_touch_keyboard(Renderer *r, Canvas *cv, int scale,
+                                const SplashState *state,
+                                const TouchKeyboardLayout *layout) {
+  double s = (double)scale;
+  Color bg = state->colors.background;
+  Color fg = state->colors.foreground;
+  Color accent = state->colors.accent;
+
+  Color panel_bg = blend_color(bg, fg, 0.05);
+  Color panel_border = blend_color(bg, fg, 0.22);
+  Color key_bg = blend_color(bg, fg, 0.10);
+  Color key_border = blend_color(bg, fg, 0.28);
+  Color mod_bg = blend_color(bg, fg, 0.17);
+  Color mod_border = blend_color(bg, fg, 0.35);
+  Color active_bg = blend_color(bg, accent, 0.25);
+
+  double panel_r = clampd(layout->key_radius * 1.4, 3.0, 10.0);
+  fill_rrect(cv, layout->panel.x * s, layout->panel.y * s,
+             layout->panel.w * s, layout->panel.h * s,
+             panel_r * s, panel_bg);
+  stroke_rrect_inside(cv, layout->panel.x * s, layout->panel.y * s,
+                      layout->panel.w * s, layout->panel.h * s,
+                      panel_r * s, 1.0 * s, panel_border);
+
+  int char_px = 0;
+  int label_px = 0;
+  for (int i = 0; i < layout->key_count; i++) {
+    const TouchKey *k = &layout->keys[i];
+    bool is_single = (k->label[0] != '\0' && k->label[1] == '\0');
+    int px = pick_key_font_px(r, k, scale);
+    if (is_single) {
+      if (char_px == 0 || px < char_px) char_px = px;
+    } else {
+      if (label_px == 0 || px < label_px) label_px = px;
+    }
+  }
+  if (char_px == 0) char_px = (int)lround(14.0 * s);
+  if (label_px == 0) label_px = (int)lround(12.0 * s);
+
+  double kr = layout->key_radius * s;
+  for (int i = 0; i < layout->key_count; i++) {
+    const TouchKey *k = &layout->keys[i];
+    bool is_single = (k->label[0] != '\0' && k->label[1] == '\0');
+    bool is_mod = (k->kind != KBD_KEY_CHAR && k->kind != KBD_KEY_SPACE);
+
+    Color fill = is_mod ? mod_bg : key_bg;
+    Color border = is_mod ? mod_border : key_border;
+    Color text_col = fg;
+    double bw = 1.0 * s;
+
+    if (k->accent) {
+      fill = accent;
+      border = accent;
+      text_col = bg;
+    } else if (k->active) {
+      fill = active_bg;
+      border = accent;
+      text_col = accent;
+      bw = 1.5 * s;
+    }
+
+    double kx = k->rect.x * s;
+    double ky = k->rect.y * s;
+    double kw = k->rect.w * s;
+    double kh = k->rect.h * s;
+
+    fill_rrect(cv, kx, ky, kw, kh, kr, fill);
+    stroke_rrect_inside(cv, kx, ky, kw, kh, kr, bw, border);
+
+    int px = is_single ? char_px : label_px;
+    double tw = measure_text_px(r, k->label, px);
+    double tx = kx + (kw - tw) * 0.5;
+    double ty = ky + kh * 0.5;
+
+    Canvas kcv = *cv;
+    int cx0 = (int)floor(kx + bw);
+    int cy0 = (int)floor(ky + bw);
+    int cx1 = (int)ceil(kx + kw - bw);
+    int cy1 = (int)ceil(ky + kh - bw);
+    if (cx0 > kcv.clip_x0) kcv.clip_x0 = cx0;
+    if (cy0 > kcv.clip_y0) kcv.clip_y0 = cy0;
+    if (cx1 < kcv.clip_x1) kcv.clip_x1 = cx1;
+    if (cy1 < kcv.clip_y1) kcv.clip_y1 = cy1;
+
+    draw_text_px(r, &kcv, k->label, px, tx, ty, text_col);
+  }
+}
+
 void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
                    int stride_px, int scale, const SplashState *state,
-                   bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect) {
+                   bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect,
+                   Rect *out_field_rect) {
   if (scale < 1) scale = 1;
   Canvas cv = {
     .px = pixels,
@@ -599,22 +705,61 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   double lw = width / s;
   double lh = height / s;
 
-  /* Logo */
+  bool show_kbd = (state->phase == PHASE_PASSWORD && state->keyboard_visible);
+  TouchKeyboardLayout kbd_layout;
+  if (show_kbd) {
+    touch_kbd_layout(&kbd_layout, lw, lh, state->keyboard_shift, state->keyboard_symbols);
+  }
+
+  /* Logo and password field coordinates */
   double logo_w = fmin(810.0, lw - 80.0);
   if (logo_w < 81.0) logo_w = 81.0;
   double logo_h = logo_w * 19.0 / 81.0;
   double logo_x = (lw - logo_w) * 0.5;
   double logo_y = (lh - logo_h) * 0.5;
-  draw_logo(&cv, logo_x * s, logo_y * s, logo_w * s, logo_h * s, state->colors.accent);
 
-  /* Password field coordinates (shared with progress bar & message) */
   double field_w = 286.0;
   double field_h = 48.0;
   double field_x = (lw - field_w) * 0.5;
   double field_y = logo_y + logo_h + 40.0;
 
+  if (show_kbd) {
+    double kbd_top = kbd_layout.panel.y;
+    double top_pad = clampd(kbd_top * 0.06, 8.0, 24.0);
+    double bot_pad = clampd(kbd_top * 0.07, 10.0, 24.0);
+    double msg_reserve = state->message[0] ? 26.0 : 0.0;
+    double gap = clampd(kbd_top * 0.09, 10.0, 40.0);
+    double avail_logo_h = kbd_top - top_pad - bot_pad - gap - field_h - msg_reserve;
+    double max_logo_h = fmin(avail_logo_h, kbd_top * 0.45);
+    if (max_logo_h < 24.0) max_logo_h = 24.0;
+    if (logo_h > max_logo_h) {
+      logo_h = max_logo_h;
+      logo_w = logo_h * 81.0 / 19.0;
+      logo_x = (lw - logo_w) * 0.5;
+    }
+
+    double group_h = logo_h + gap + field_h + msg_reserve;
+    logo_y = (kbd_top - group_h) * 0.5;
+    if (logo_y < top_pad) logo_y = top_pad;
+    field_y = logo_y + logo_h + gap;
+
+    /* Keep padlock and password field inside narrow portrait screens */
+    double lock_h = field_h * 0.8;
+    double lock_w = lock_h * 84.0 / 96.0;
+    if (field_x - 15.0 - lock_w < 16.0) {
+      double max_fw = lw - 32.0 - lock_w - 15.0;
+      if (max_fw >= 140.0 && max_fw < field_w) {
+        field_w = max_fw;
+      }
+      field_x = 16.0 + lock_w + 15.0;
+    }
+  }
+
+  draw_logo(&cv, logo_x * s, logo_y * s, logo_w * s, logo_h * s, state->colors.accent);
+
   if (out_eye_rect) *out_eye_rect = (Rect){ 0, 0, 0, 0 };
   if (out_layout_rect) *out_layout_rect = (Rect){ 0, 0, 0, 0 };
+  if (out_field_rect) *out_field_rect = (Rect){ 0, 0, 0, 0 };
 
   if (state->phase == PHASE_PASSWORD) {
     Color field_col = state->password_failed ? state->colors.error : state->colors.foreground;
@@ -630,6 +775,9 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
     /* Field fill + 2px border */
     fill_rect(&cv, field_x * s, field_y * s, field_w * s, field_h * s, field_bg, 1.0);
     stroke_rrect_inside(&cv, field_x * s, field_y * s, field_w * s, field_h * s, 0.0, 2.0 * s, field_col);
+    if (out_field_rect) {
+      *out_field_rect = (Rect){ field_x, field_y, field_w, field_h };
+    }
 
     /* Eye icon */
     double eye_h = 14.0;
@@ -671,7 +819,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
       }
     }
 
-    /* Bottom-right layout switcher */
+    /* Layout switcher (bottom-right normally, top-right while keyboard is open) */
     if (state->layout_count > 1) {
       Color tint = state->colors.foreground;
       if (state->layout_flash_start_ms > 0 && state->now_ms >= state->layout_flash_start_ms) {
@@ -689,14 +837,18 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
       double kb_w = 20.0;
       double row_w = label_w + 10.0 + kb_w;
       double row_h = 18.0;
-      double rx = lw - 32.0 - row_w;
-      double ry = lh - 32.0 - row_h;
+      double rx = lw - (show_kbd ? 20.0 : 32.0) - row_w;
+      double ry = show_kbd ? 16.0 : (lh - 32.0 - row_h);
 
       draw_text_px(r, &cv, label, font_px, rx * s, (ry + row_h * 0.5) * s, tint);
       draw_keyboard(&cv, (rx + label_w + 10.0) * s, (ry + (row_h - kb_h) * 0.5) * s, kb_h * s, tint);
       if (out_layout_rect) {
         *out_layout_rect = (Rect){ rx - 8.0, ry - 8.0, row_w + 16.0, row_h + 16.0 };
       }
+    }
+
+    if (show_kbd) {
+      draw_touch_keyboard(r, &cv, scale, state, &kbd_layout);
     }
   }
 
@@ -723,7 +875,8 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
       }
     }
     double mx = (width - tw) * 0.5;
-    double my = (field_y + field_h + 24.0 + 8.0) * s;
+    double msg_offset = show_kbd ? 16.0 : 32.0;
+    double my = (field_y + field_h + msg_offset) * s;
     draw_text_px(r, &cv, buf, font_px, mx, my, state->colors.foreground);
   }
 

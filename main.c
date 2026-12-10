@@ -202,7 +202,7 @@ static void submit_password(App *app) {
   if (pipe2(pipefd, O_CLOEXEC) != 0) {
     explicit_bzero(pw, sizeof(pw));
     app->ui.password_failed = true;
-    app->ui.phase = PHASE_PASSWORD;
+    touch_kbd_set_phase(&app->ui, PHASE_PASSWORD);
     app->dirty = true;
     return;
   }
@@ -213,7 +213,7 @@ static void submit_password(App *app) {
     close(pipefd[1]);
     explicit_bzero(pw, sizeof(pw));
     app->ui.password_failed = true;
-    app->ui.phase = PHASE_PASSWORD;
+    touch_kbd_set_phase(&app->ui, PHASE_PASSWORD);
     app->dirty = true;
     return;
   }
@@ -237,7 +237,7 @@ static void submit_password(App *app) {
   set_revealed(app, false, false);
   hide_pointer(app);
   app->ui.pointer_centered = false;
-  app->ui.phase = PHASE_PROGRESS;
+  touch_kbd_set_phase(&app->ui, PHASE_PROGRESS);
   app->dirty = true;
 
   close(pipefd[0]);
@@ -278,10 +278,10 @@ static void read_request_file(App *app) {
   char ans[64];
   if (read_file_small(SPLASH_RUN_DIR "/answering", ans, sizeof(ans)) && atoi(ans) == id) {
     app->submitted_id = id;
-    app->ui.phase = PHASE_PROGRESS;
+    touch_kbd_set_phase(&app->ui, PHASE_PROGRESS);
     app->dirty = true;
   } else {
-    app->ui.phase = PHASE_PASSWORD;
+    touch_kbd_set_phase(&app->ui, PHASE_PASSWORD);
     app->dirty = true;
   }
 }
@@ -301,7 +301,7 @@ static void read_unlocked_file(App *app) {
   set_revealed(app, false, false);
   hide_pointer(app);
   app->ui.pointer_centered = false;
-  app->ui.phase = PHASE_PROGRESS;
+  touch_kbd_set_phase(&app->ui, PHASE_PROGRESS);
   app->dirty = true;
 }
 
@@ -443,23 +443,53 @@ static void cb_pointer_move_abs(void *ctx, double nx, double ny) {
   app->dirty = true;
 }
 
-static bool point_in_rect(double x, double y, Rect r) {
-  return r.w > 0 && r.h > 0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+static void cb_kbd_append(void *ctx, const char *utf8) {
+  App *app = ctx;
+  input_reset_compose(app->input);
+  cb_append(app, utf8);
 }
 
-static void handle_hit_output(App *app, DrmOutput *out, double lx, double ly) {
+static void cb_kbd_remove_last(void *ctx) {
+  App *app = ctx;
+  input_reset_compose(app->input);
+  cb_remove_last(app);
+}
+
+static void cb_kbd_submit(void *ctx) {
+  App *app = ctx;
+  input_reset_compose(app->input);
+  cb_submit(app);
+}
+
+static void cb_kbd_state_changed(void *ctx, bool do_hide_pointer, bool do_touch_reveal) {
+  App *app = ctx;
+  if (do_hide_pointer) hide_pointer(app);
+  if (do_touch_reveal) touch_reveal_timer(app);
+  app->dirty = true;
+}
+
+static void handle_hit_output(App *app, DrmOutput *out, double lx, double ly, bool is_touch) {
   if (app->ui.phase != PHASE_PASSWORD || !out) return;
-  if (point_in_rect(lx, ly, out->eye_rect)) {
-    cb_toggle_reveal(app);
-  } else if (point_in_rect(lx, ly, out->layout_rect)) {
-    cb_next_layout(app);
-  }
+  int scale = out->scale > 0 ? out->scale : 1;
+  double lw = (double)out->mode_w / scale;
+  double lh = (double)out->mode_h / scale;
+  static const TouchKbdActions actions = {
+    .on_append = cb_kbd_append,
+    .on_remove_last = cb_kbd_remove_last,
+    .on_submit = cb_kbd_submit,
+    .on_toggle_reveal = cb_toggle_reveal,
+    .on_next_layout = cb_next_layout,
+    .on_state_changed = cb_kbd_state_changed,
+  };
+  touch_kbd_handle_hit(&app->ui, lw, lh,
+                       out->eye_rect, out->layout_rect, out->field_rect,
+                       lx, ly, is_touch, &actions, app);
 }
 
 static void cb_pointer_click(void *ctx) {
   App *app = ctx;
   if (!app->ui.pointer_visible || app->drm.output_count <= 0) return;
-  handle_hit_output(app, &app->drm.outputs[0], app->ui.pointer_x, app->ui.pointer_y);
+  handle_hit_output(app, &app->drm.outputs[0], app->ui.pointer_x, app->ui.pointer_y, false);
 }
 
 static void cb_touch_tap(void *ctx, double nx, double ny) {
@@ -476,7 +506,7 @@ static void cb_touch_tap(void *ctx, double nx, double ny) {
   }
   double lw = (double)target->mode_w / target->scale;
   double lh = (double)target->mode_h / target->scale;
-  handle_hit_output(app, target, nx * lw, ny * lh);
+  handle_hit_output(app, target, nx * lw, ny * lh, true);
 }
 
 static void cb_power_button(void *ctx) {
@@ -525,6 +555,7 @@ static int run_preview(int argc, char **argv) {
   const char *msg = "";
   const char *colors_path = NULL;
   bool revealed = false, failed = false, cursor = false, flash = false;
+  bool keyboard = false, kbd_shift = false, kbd_symbols = false;
 
   for (int i = 2; i < argc; i++) {
     if (strcmp(argv[i], "--phase") == 0 && i + 1 < argc) phase_str = argv[++i];
@@ -542,6 +573,9 @@ static int run_preview(int argc, char **argv) {
     else if (strcmp(argv[i], "--failed") == 0) failed = true;
     else if (strcmp(argv[i], "--cursor") == 0) cursor = true;
     else if (strcmp(argv[i], "--flash") == 0) flash = true;
+    else if (strcmp(argv[i], "--keyboard") == 0) keyboard = true;
+    else if (strcmp(argv[i], "--keyboard-shift") == 0) { keyboard = true; kbd_shift = true; }
+    else if (strcmp(argv[i], "--keyboard-symbols") == 0) { keyboard = true; kbd_symbols = true; }
   }
 
   if (!out_path) {
@@ -560,6 +594,9 @@ static int run_preview(int argc, char **argv) {
   ui.password_len = strlen(ui.password);
   ui.password_revealed = revealed;
   ui.password_failed = failed;
+  ui.keyboard_visible = keyboard && ui.phase == PHASE_PASSWORD;
+  ui.keyboard_shift = kbd_shift && !kbd_symbols;
+  ui.keyboard_symbols = kbd_symbols;
   snprintf(ui.message, sizeof(ui.message), "%s", msg);
   ui.now_ms = 1000;
   if (flash) ui.layout_flash_start_ms = 900;
@@ -573,7 +610,7 @@ static int run_preview(int argc, char **argv) {
   uint32_t *buf = calloc((size_t)w * (size_t)h, sizeof(uint32_t));
   if (!r || !buf) return 1;
 
-  renderer_draw(r, buf, w, h, w, scale, &ui, true, NULL, NULL);
+  renderer_draw(r, buf, w, h, w, scale, &ui, true, NULL, NULL, NULL);
   bool ok = renderer_write_ppm(out_path, buf, w, h);
   free(buf);
   renderer_destroy(r);
@@ -877,7 +914,7 @@ int main(int argc, char **argv) {
                 app.dirty = true;
               } else {
                 app.ui.password_failed = (code != 0);
-                app.ui.phase = PHASE_PASSWORD;
+                touch_kbd_set_phase(&app.ui, PHASE_PASSWORD);
                 app.dirty = true;
               }
             }
