@@ -356,6 +356,9 @@ void input_dispatch(InputState *in, bool field_visible, int layout_count) {
       }
 
       if (state == LIBINPUT_KEY_STATE_PRESSED) {
+        if (field_visible && in->cbs.on_key_activity) {
+          in->cbs.on_key_activity(in->cb_ctx, false);
+        }
         enum xkb_state_component changed = xkb_state_update_key(in->xkb_state, xkb_kc, XKB_KEY_DOWN);
         if (changed & XKB_STATE_LEDS) sync_keyboard_leds(in);
         handle_key_action(in, xkb_kc, false, field_visible, layout_count);
@@ -392,9 +395,13 @@ void input_dispatch(InputState *in, bool field_visible, int layout_count) {
       }
     } else if (type == LIBINPUT_EVENT_POINTER_BUTTON) {
       struct libinput_event_pointer *pev = libinput_event_get_pointer_event(ev);
-      if (libinput_event_pointer_get_button(pev) == BTN_LEFT &&
-          libinput_event_pointer_get_button_state(pev) == LIBINPUT_BUTTON_STATE_PRESSED) {
-        if (in->cbs.on_pointer_click) in->cbs.on_pointer_click(in->cb_ctx);
+      if (libinput_event_pointer_get_button_state(pev) == LIBINPUT_BUTTON_STATE_PRESSED) {
+        if (field_visible && in->cbs.on_pointer_activity) {
+          in->cbs.on_pointer_activity(in->cb_ctx);
+        }
+        if (libinput_event_pointer_get_button(pev) == BTN_LEFT && in->cbs.on_pointer_click) {
+          in->cbs.on_pointer_click(in->cb_ctx);
+        }
       }
     } else if (type == LIBINPUT_EVENT_TOUCH_DOWN) {
       struct libinput_event_touch *tev = libinput_event_get_touch_event(ev);
@@ -414,5 +421,8 @@ uint64_t input_next_repeat_ms(InputState *in) {
 void input_handle_repeat(InputState *in, uint64_t now, bool field_visible, int layout_count) {
   if (!in || !in->repeat_active || now < in->repeat_next_ms) return;
   in->repeat_next_ms = now + REPEAT_INTERVAL_MS;
+  if (field_visible && in->cbs.on_key_activity) {
+    in->cbs.on_key_activity(in->cb_ctx, true);
+  }
   handle_key_action(in, in->repeat_keycode, true, field_visible, layout_count);
 }

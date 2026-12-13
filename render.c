@@ -700,12 +700,24 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
     }
   }
 
-  /* Boot hook message under field/logo */
+  /* Boot hook message, or idle poweroff countdown when no hook message is showing */
+  char idle_buf[64] = { 0 };
+  const char *msg_text = NULL;
+  Color msg_color = state->colors.foreground;
   if (state->message[0]) {
+    msg_text = state->message;
+  } else if (state->phase == PHASE_PASSWORD && state->idle_warning_sec > 0) {
+    snprintf(idle_buf, sizeof(idle_buf), "Powering off in %ds", state->idle_warning_sec);
+    msg_text = idle_buf;
+    msg_color = state->idle_urgent
+      ? state->colors.error
+      : blend_color(state->colors.background, state->colors.foreground, 0.65);
+  }
+  if (msg_text) {
     int font_px = (int)lround(16.0 * s);
     double max_w = (lw - 80.0) * s;
     char buf[MAX_MESSAGE_BYTES];
-    snprintf(buf, sizeof(buf), "%s", state->message);
+    snprintf(buf, sizeof(buf), "%s", msg_text);
     double tw = measure_text_px(r, buf, font_px);
     if (tw > max_w && max_w > 40.0) {
       size_t len = strlen(buf);
@@ -724,7 +736,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
     }
     double mx = (width - tw) * 0.5;
     double my = (field_y + field_h + 24.0 + 8.0) * s;
-    draw_text_px(r, &cv, buf, font_px, mx, my, state->colors.foreground);
+    draw_text_px(r, &cv, buf, font_px, mx, my, msg_color);
   }
 
   /* Pointer cursor */

@@ -60,6 +60,10 @@ typedef struct {
   /* Boot hook message */
   char message[MAX_MESSAGE_BYTES];
 
+  /* Idle poweroff countdown (0 when hidden/inactive; 1..15 during warning) */
+  int idle_warning_sec;
+  bool idle_urgent;
+
   /* Pointer / cursor state (logical coords on primary output 0) */
   bool pointer_visible;
   bool pointer_centered;
@@ -154,6 +158,8 @@ typedef struct InputCallbacks {
   void (*on_pointer_click)(void *ctx);
   void (*on_touch_tap)(void *ctx, double norm_x, double norm_y);
   void (*on_power_button)(void *ctx);
+  void (*on_key_activity)(void *ctx, bool is_repeat);
+  void (*on_pointer_activity)(void *ctx);
 } InputCallbacks;
 
 InputState *input_create(const char *model, const char *layout,
@@ -166,5 +172,30 @@ void input_reset_compose(InputState *in);
 void input_dispatch(InputState *in, bool field_visible, int layout_count);
 uint64_t input_next_repeat_ms(InputState *in);
 void input_handle_repeat(InputState *in, uint64_t now, bool field_visible, int layout_count);
+
+/* Idle poweroff timer (omarchy.splash.timeout / OMARCHY_SPLASH_TIMEOUT) */
+#define IDLE_TIMEOUT_MIN_SEC 10
+#define IDLE_TIMEOUT_MAX_SEC 86400
+#define IDLE_WARNING_SEC 15
+#define IDLE_URGENT_SEC 5
+
+typedef struct {
+  int timeout_sec;
+  bool active;
+  bool triggered;
+  uint64_t deadline_ms;
+} IdleTimer;
+
+int idle_parse_timeout_value(const char *val);
+int idle_parse_cmdline(const char *cmdline);
+int idle_resolve_timeout(const char *env_val, const char *cmdline_path);
+
+void idle_init(IdleTimer *t, int timeout_sec);
+void idle_set_active(IdleTimer *t, bool active, uint64_t now);
+void idle_touch(IdleTimer *t, uint64_t now);
+void idle_touch_key(IdleTimer *t, bool is_repeat, uint64_t now);
+int idle_remaining_sec(const IdleTimer *t, uint64_t now);
+uint64_t idle_next_wakeup_ms(const IdleTimer *t, uint64_t now);
+bool idle_step(IdleTimer *t, uint64_t now, int *out_warning_sec, bool *out_urgent);
 
 #endif

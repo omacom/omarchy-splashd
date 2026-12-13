@@ -46,6 +46,7 @@ typedef struct {
   char request_cmd[1024];
 
   pid_t unlock_pid;
+  IdleTimer idle;
   bool dirty;
   bool running;
   bool dismissed;
@@ -238,6 +239,9 @@ static void submit_password(App *app) {
   hide_pointer(app);
   app->ui.pointer_centered = false;
   app->ui.phase = PHASE_PROGRESS;
+  idle_set_active(&app->idle, false, now_ms());
+  app->ui.idle_warning_sec = 0;
+  app->ui.idle_urgent = false;
   app->dirty = true;
 
   close(pipefd[0]);
@@ -302,6 +306,9 @@ static void read_unlocked_file(App *app) {
   hide_pointer(app);
   app->ui.pointer_centered = false;
   app->ui.phase = PHASE_PROGRESS;
+  idle_set_active(&app->idle, false, now_ms());
+  app->ui.idle_warning_sec = 0;
+  app->ui.idle_urgent = false;
   app->dirty = true;
 }
 
@@ -401,9 +408,46 @@ static void cb_next_layout(void *ctx) {
   app->dirty = true;
 }
 
+static void cb_power_button(void *ctx);
+
+static void sync_idle_ui(App *app, uint64_t now) {
+  idle_set_active(&app->idle, app->ui.phase == PHASE_PASSWORD, now);
+  int warn_sec = 0;
+  bool urgent = false;
+  bool expired = idle_step(&app->idle, now, &warn_sec, &urgent);
+  if (warn_sec != app->ui.idle_warning_sec || urgent != app->ui.idle_urgent) {
+    app->ui.idle_warning_sec = warn_sec;
+    app->ui.idle_urgent = urgent;
+    app->dirty = true;
+  }
+  if (expired) {
+    cb_power_button(app);
+  }
+}
+
+static void touch_idle(App *app) {
+  if (app->ui.phase != PHASE_PASSWORD) return;
+  uint64_t now = now_ms();
+  idle_touch(&app->idle, now);
+  sync_idle_ui(app, now);
+}
+
+static void cb_key_activity(void *ctx, bool is_repeat) {
+  App *app = ctx;
+  if (app->ui.phase != PHASE_PASSWORD) return;
+  uint64_t now = now_ms();
+  idle_touch_key(&app->idle, is_repeat, now);
+  sync_idle_ui(app, now);
+}
+
+static void cb_pointer_activity(void *ctx) {
+  touch_idle((App *)ctx);
+}
+
 static void cb_pointer_move(void *ctx, double dx, double dy) {
   App *app = ctx;
   if (app->ui.phase != PHASE_PASSWORD || app->drm.output_count <= 0) return;
+  touch_idle(app);
   DrmOutput *out = &app->drm.outputs[0];
   double lw = (double)out->mode_w / out->scale;
   double lh = (double)out->mode_h / out->scale;
@@ -426,6 +470,7 @@ static void cb_pointer_move(void *ctx, double dx, double dy) {
 static void cb_pointer_move_abs(void *ctx, double nx, double ny) {
   App *app = ctx;
   if (app->ui.phase != PHASE_PASSWORD || app->drm.output_count <= 0) return;
+  touch_idle(app);
   DrmOutput *out = &app->drm.outputs[0];
   double lw = (double)out->mode_w / out->scale;
   double lh = (double)out->mode_h / out->scale;
@@ -458,12 +503,14 @@ static void handle_hit_output(App *app, DrmOutput *out, double lx, double ly) {
 
 static void cb_pointer_click(void *ctx) {
   App *app = ctx;
+  touch_idle(app);
   if (!app->ui.pointer_visible || app->drm.output_count <= 0) return;
   handle_hit_output(app, &app->drm.outputs[0], app->ui.pointer_x, app->ui.pointer_y);
 }
 
 static void cb_touch_tap(void *ctx, double nx, double ny) {
   App *app = ctx;
+  touch_idle(app);
   if (app->drm.output_count <= 0) return;
   /* Prefer an internal panel (eDP/DSI/LVDS) for laptop touchscreens when an
    * external monitor is first in the output list; otherwise fall back to 0. */
@@ -512,6 +559,8 @@ static bool step_animations(App *app, uint64_t now) {
     hide_pointer(app);
   }
 
+  sync_idle_ui(app, now);
+
   return animating;
 }
 
@@ -525,6 +574,7 @@ static int run_preview(int argc, char **argv) {
   const char *msg = "";
   const char *colors_path = NULL;
   bool revealed = false, failed = false, cursor = false, flash = false;
+  int idle_remaining = 0;
 
   for (int i = 2; i < argc; i++) {
     if (strcmp(argv[i], "--phase") == 0 && i + 1 < argc) phase_str = argv[++i];
@@ -537,6 +587,7 @@ static int run_preview(int argc, char **argv) {
     else if (strcmp(argv[i], "--variants") == 0 && i + 1 < argc) variants = argv[++i];
     else if (strcmp(argv[i], "--message") == 0 && i + 1 < argc) msg = argv[++i];
     else if (strcmp(argv[i], "--colors") == 0 && i + 1 < argc) colors_path = argv[++i];
+    else if (strcmp(argv[i], "--idle-remaining") == 0 && i + 1 < argc) idle_remaining = atoi(argv[++i]);
     else if (strcmp(argv[i], "--progress") == 0 && i + 1 < argc) i++;
     else if (strcmp(argv[i], "--revealed") == 0) revealed = true;
     else if (strcmp(argv[i], "--failed") == 0) failed = true;
@@ -561,6 +612,10 @@ static int run_preview(int argc, char **argv) {
   ui.password_revealed = revealed;
   ui.password_failed = failed;
   snprintf(ui.message, sizeof(ui.message), "%s", msg);
+  if (idle_remaining > 0) {
+    ui.idle_warning_sec = idle_remaining;
+    ui.idle_urgent = (idle_remaining <= IDLE_URGENT_SEC);
+  }
   ui.now_ms = 1000;
   if (flash) ui.layout_flash_start_ms = 900;
   if (cursor) {
@@ -666,6 +721,7 @@ int main(int argc, char **argv) {
 
   splash_colors_load(&app.ui.colors, SPLASH_RUN_DIR "/colors");
   parse_layouts(&app.ui, getenv("OMARCHY_SPLASH_XKBLAYOUT"), getenv("OMARCHY_SPLASH_XKBVARIANT"));
+  idle_init(&app.idle, idle_resolve_timeout(getenv("OMARCHY_SPLASH_TIMEOUT"), "/proc/cmdline"));
 
   const char *devices = getenv("OMARCHY_SPLASH_DRM_DEVICES");
   if (!devices || !*devices) devices = getenv("WLR_DRM_DEVICES");
@@ -752,6 +808,8 @@ int main(int argc, char **argv) {
     .on_pointer_click = cb_pointer_click,
     .on_touch_tap = cb_touch_tap,
     .on_power_button = cb_power_button,
+    .on_key_activity = cb_key_activity,
+    .on_pointer_activity = cb_pointer_activity,
   };
   app.input = input_create(getenv("OMARCHY_SPLASH_XKBMODEL"),
                            getenv("OMARCHY_SPLASH_XKBLAYOUT"),
@@ -817,6 +875,10 @@ int main(int argc, char **argv) {
     }
     if (app.ui.pointer_hide_ms > 0 && (next_deadline == 0 || app.ui.pointer_hide_ms < next_deadline)) {
       next_deadline = app.ui.pointer_hide_ms;
+    }
+    uint64_t idle_wake = idle_next_wakeup_ms(&app.idle, now);
+    if (idle_wake > 0 && (next_deadline == 0 || idle_wake < next_deadline)) {
+      next_deadline = idle_wake;
     }
     if (next_deadline > 0) {
       int delta = next_deadline > now ? (int)(next_deadline - now) : 0;
