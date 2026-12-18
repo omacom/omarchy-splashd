@@ -599,12 +599,15 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   double lw = width / s;
   double lh = height / s;
 
-  /* Logo */
-  double logo_w = fmin(810.0, lw - 80.0);
-  if (logo_w < 81.0) logo_w = 81.0;
-  double logo_h = logo_w * 19.0 / 81.0;
-  double logo_x = (lw - logo_w) * 0.5;
-  double logo_y = (lh - logo_h) * 0.5;
+  /* Logo: 810 wide, but no wider than half the screen, which it nearly filled
+   * on a small panel at scale 2. Each cell of its 81x19 grid is a whole number
+   * of the display's pixels, on a whole pixel, so no seams show between them. */
+  int logo_cell = (int)floor(fmin(810.0 * s, width / 2.0) / 81.0);
+  if (logo_cell < 1) logo_cell = 1;
+  double logo_w = 81.0 * logo_cell / s;
+  double logo_h = 19.0 * logo_cell / s;
+  double logo_x = floor((width - 81.0 * logo_cell) / 2.0) / s;
+  double logo_y = floor((height - 19.0 * logo_cell) / 2.0) / s;
   draw_logo(&cv, logo_x * s, logo_y * s, logo_w * s, logo_h * s, state->colors.accent);
 
   /* Password field coordinates (shared with progress bar & message) */
