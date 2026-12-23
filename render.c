@@ -595,11 +595,14 @@ static Layout scene_layout(Renderer *r, int width, int height, int scale, const 
   L.lw = width / L.s;
   L.lh = height / L.s;
 
-  L.logo_w = fmin(810.0, L.lw - 80.0);
-  if (L.logo_w < 81.0) L.logo_w = 81.0;
-  L.logo_h = L.logo_w * 19.0 / 81.0;
-  L.logo_x = (L.lw - L.logo_w) * 0.5;
-  L.logo_y = (L.lh - L.logo_h) * 0.5;
+  /* Cap the logo at half the output width and align its grid to device pixels
+   * so fractional cell edges do not leave seams. */
+  int logo_cell = (int)floor(fmin(810.0 * L.s, width / 2.0) / 81.0);
+  if (logo_cell < 1) logo_cell = 1;
+  L.logo_w = 81.0 * logo_cell / L.s;
+  L.logo_h = 19.0 * logo_cell / L.s;
+  L.logo_x = floor((width - 81.0 * logo_cell) / 2.0) / L.s;
+  L.logo_y = floor((height - 19.0 * logo_cell) / 2.0) / L.s;
 
   /* Password field coordinates (shared with the message) */
   L.field_w = 286.0;
