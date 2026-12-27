@@ -36,6 +36,7 @@ struct Renderer {
   FT_Library ft;
   FT_Face face;
   bool has_font;
+  SplashPicture picture;
 };
 
 static inline double clampd(double v, double lo, double hi) {
@@ -330,6 +331,18 @@ static void draw_logo(Canvas *cv, double x, double y, double w, double h, const 
   }
 }
 
+/* Every pixel as a square of whole device pixels */
+static void draw_picture(Canvas *cv, const SplashPicture *p, double x, double y, double w) {
+  double px = w / p->width;
+  for (int row = 0; row < p->height; row++) {
+    const uint8_t *line = p->pixels + row * p->width;
+    for (int start = 0, end; start < p->width; start = end) {
+      for (end = start + 1; end < p->width && line[end] == line[start]; end++) { }
+      fill_rect(cv, x + start * px, y + row * px, (end - start) * px, px, p->palette[line[start]], 1.0);
+    }
+  }
+}
+
 /* Padlock on 84x96 grid matching Lock.qml */
 static void draw_lock(Canvas *cv, double x, double y, double height, Color color, Color cutout) {
   double u = height / 96.0;
@@ -579,6 +592,27 @@ Renderer *renderer_create(const char *font_path) {
   return r;
 }
 
+void renderer_load_picture(Renderer *r, const char *path) {
+  SplashPicture *p = &r->picture;
+  p->width = 0;
+  FILE *f = path ? fopen(path, "rb") : NULL;
+  if (!f) return;
+
+  uint8_t size[4];
+  if (fread(size, 1, sizeof(size), f) == sizeof(size) && fread(p->palette, 1, sizeof(p->palette), f) == sizeof(p->palette)) {
+    int width = size[0] << 8 | size[1], height = size[2] << 8 | size[3];
+    size_t count = (size_t)width * height;
+    bool good = width > 0 && width <= PICTURE_MAX_WIDTH && height > 0 && height <= PICTURE_MAX_HEIGHT &&
+                fread(p->pixels, 1, count, f) == count && fgetc(f) == EOF;
+    for (size_t i = 0; good && i < count; i++) good = p->pixels[i] < PICTURE_COLORS;
+    if (good) {
+      p->width = width;
+      p->height = height;
+    }
+  }
+  fclose(f);
+}
+
 void renderer_destroy(Renderer *r) {
   if (!r) return;
   if (r->has_font) FT_Done_Face(r->face);
@@ -590,6 +624,7 @@ void renderer_destroy(Renderer *r) {
 typedef struct {
   double s, lw, lh;
   double logo_x, logo_y, logo_w, logo_h;
+  bool picture;
   double field_x, field_y, field_w, field_h;
   /* layout switcher row, shown with more than one layout */
   int label_px;
@@ -610,6 +645,20 @@ static Layout scene_layout(Renderer *r, int width, int height, int scale, const 
   L.logo_h = L.logo_w * 19.0 / 81.0;
   L.logo_x = (L.lw - L.logo_w) * 0.5;
   L.logo_y = (L.lh - L.logo_h) * 0.5;
+
+  const SplashPicture *p = &r->picture;
+  /* The largest whole step that leaves the field and the message room, or the
+   * wordmark on a display too small for any */
+  int step = p->width
+    ? (int)(fmin(fmin(960.0, L.lw - 80.0) / p->width, fmin(600.0, L.lh - 272.0) / p->height) * L.s + 1e-6)
+    : 0;
+  L.picture = step > 0;
+  if (L.picture) {
+    L.logo_w = p->width * step / L.s;
+    L.logo_h = p->height * step / L.s;
+    L.logo_x = floor((width - p->width * step) * 0.5) / L.s;
+    L.logo_y = floor((height - p->height * step) * 0.5) / L.s;
+  }
 
   /* Password field coordinates (shared with the message) */
   L.field_w = 286.0;
@@ -658,7 +707,8 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   double field_x = L.field_x, field_y = L.field_y, field_w = L.field_w, field_h = L.field_h;
 
   /* Logo */
-  draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state);
+  if (L.picture) draw_picture(&cv, &r->picture, L.logo_x * s, L.logo_y * s, L.logo_w * s);
+  else draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state);
 
   if (out_eye_rect) *out_eye_rect = (Rect){ 0, 0, 0, 0 };
   if (out_layout_rect) *out_layout_rect = (Rect){ 0, 0, 0, 0 };
@@ -834,8 +884,8 @@ int renderer_damage(Renderer *r, int width, int height, int scale, bool draw_cur
   bool field_before = before->phase == PHASE_PASSWORD;
   bool field_after = after->phase == PHASE_PASSWORD;
 
-  if (before->roll_level != after->roll_level ||
-      (after->roll_level > 0 && before->roll_step != after->roll_step)) {
+  if (!La.picture && (before->roll_level != after->roll_level ||
+      (after->roll_level > 0 && before->roll_step != after->roll_step))) {
     out[n++] = logo_box(&La, width, height);
   }
 

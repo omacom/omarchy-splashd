@@ -6,6 +6,8 @@ Renders the themed boot screen, centered five-band Omarchy wordmark, and passwor
 
 From the password's submission until the desktop takes over, the wordmark's five bars roll down over it. They settle before the handoff, so the last frame is the wordmark at rest, as the desktop's startup cover draws it. `--render-preview --phase progress --roll <ms>` renders a frame of it.
 
+A theme's picture takes the wordmark's place when `/run/omarchy-splash/picture` holds one: its width and height as two big-endian bytes each, 16 colors of three bytes, and a byte per pixel, up to 320 by 200. It is enlarged in whole steps and stays still, and anything of another size leaves the wordmark. `--render-preview --picture <file>` draws one.
+
 Supports multi-GPU outputs, HiDPI scaling, keyboard layout switching, password reveal toggle, relative and absolute pointer/touch input, live DRM hot-swap when a native GPU replaces `simpledrm`, and flicker-free `DRM_IOCTL_MODE_CLOSEFB` graphical handoff into Hyprland. The first frame shows before input devices open, and redraws cover only what changed.
 
 Build with `make` and install with `make install` (installs to `/usr/lib/omarchy-splash/omarchy-splashd`). It needs a C compiler, a C++23 compiler, `pkgconf`, `libdrm`, `freetype2`, `libinput`, `libxkbcommon`, `pixman`, `hyprutils`, and Omarchy's `aquamarine` (0.16.0-2.3 or later), which carries the boot splash's additions: `SBackendOptionsV2` with dumb buffers and deferred input, `CBackend::handoff()`, `CBackend::startInput()`, and explicit GPU selection on hot-add.
