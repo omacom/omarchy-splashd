@@ -41,6 +41,17 @@ typedef struct {
   Color error;
 } SplashColors;
 
+/* A theme's picture in the wordmark's place: big-endian width and height, 16 colors, and a byte a pixel */
+#define PICTURE_MAX_WIDTH 320
+#define PICTURE_MAX_HEIGHT 200
+#define PICTURE_COLORS 16
+
+typedef struct {
+  int width, height; /* 0 without one */
+  Color palette[PICTURE_COLORS];
+  uint8_t pixels[PICTURE_MAX_WIDTH * PICTURE_MAX_HEIGHT];
+} SplashPicture;
+
 typedef struct {
   double x, y, w, h;
 } Rect;
@@ -99,6 +110,8 @@ void splash_colors_load(SplashColors *c, const char *path);
 typedef struct Renderer Renderer;
 Renderer *renderer_create(const char *font_path);
 void renderer_destroy(Renderer *r);
+/* The picture at path, unless a byte of it is off. Then the wordmark stays. */
+void renderer_load_picture(Renderer *r, const char *path);
 /* Draws what lies in clip, or everything without one */
 void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
                    int stride_px, int scale, const SplashState *state, const Box *clip,

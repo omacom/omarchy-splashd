@@ -797,6 +797,7 @@ static int run_preview(int argc, char **argv) {
   const char *variants = "";
   const char *msg = "";
   const char *colors_path = NULL;
+  const char *picture_path = NULL;
   bool revealed = false, failed = false, cursor = false, flash = false;
   int roll_ms = -1;
 
@@ -811,6 +812,7 @@ static int run_preview(int argc, char **argv) {
     else if (strcmp(argv[i], "--variants") == 0 && i + 1 < argc) variants = argv[++i];
     else if (strcmp(argv[i], "--message") == 0 && i + 1 < argc) msg = argv[++i];
     else if (strcmp(argv[i], "--colors") == 0 && i + 1 < argc) colors_path = argv[++i];
+    else if (strcmp(argv[i], "--picture") == 0 && i + 1 < argc) picture_path = argv[++i];
     else if (strcmp(argv[i], "--progress") == 0 && i + 1 < argc) i++;
     else if (strcmp(argv[i], "--roll") == 0 && i + 1 < argc) roll_ms = atoi(argv[++i]);
     else if (strcmp(argv[i], "--revealed") == 0) revealed = true;
@@ -849,6 +851,7 @@ static int run_preview(int argc, char **argv) {
   }
 
   Renderer *r = renderer_create(SPLASH_FONT_PATH);
+  if (r) renderer_load_picture(r, picture_path);
   std::vector<uint32_t> buf((size_t)w * (size_t)h);
   if (!r) return 1;
 
@@ -882,6 +885,7 @@ int App::run() {
 
   /* Before the displays, whose first frames it draws */
   renderer = renderer_create(SPLASH_FONT_PATH);
+  if (renderer) renderer_load_picture(renderer, SPLASH_RUN_DIR "/picture");
   if (!renderer) {
     cleanup();
     return 1;
