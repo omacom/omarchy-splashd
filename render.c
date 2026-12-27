@@ -624,6 +624,7 @@ void renderer_destroy(Renderer *r) {
 typedef struct {
   double s, lw, lh;
   double logo_x, logo_y, logo_w, logo_h;
+  bool picture;
   double field_x, field_y, field_w, field_h;
   /* layout switcher row, shown with more than one layout */
   int label_px;
@@ -646,10 +647,13 @@ static Layout scene_layout(Renderer *r, int width, int height, int scale, const 
   L.logo_y = (L.lh - L.logo_h) * 0.5;
 
   const SplashPicture *p = &r->picture;
-  if (p->width) {
-    /* The largest whole step that leaves the field and the message room */
-    int step = (int)(fmin(fmin(960.0, L.lw - 80.0) / p->width, fmin(600.0, L.lh - 272.0) / p->height) * L.s);
-    if (step < 1) step = 1;
+  /* The largest whole step that leaves the field and the message room, or the
+   * wordmark on a display too small for any */
+  int step = p->width
+    ? (int)(fmin(fmin(960.0, L.lw - 80.0) / p->width, fmin(600.0, L.lh - 272.0) / p->height) * L.s + 1e-6)
+    : 0;
+  L.picture = step > 0;
+  if (L.picture) {
     L.logo_w = p->width * step / L.s;
     L.logo_h = p->height * step / L.s;
     L.logo_x = floor((width - p->width * step) * 0.5) / L.s;
@@ -703,7 +707,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   double field_x = L.field_x, field_y = L.field_y, field_w = L.field_w, field_h = L.field_h;
 
   /* Logo */
-  if (r->picture.width) draw_picture(&cv, &r->picture, L.logo_x * s, L.logo_y * s, L.logo_w * s);
+  if (L.picture) draw_picture(&cv, &r->picture, L.logo_x * s, L.logo_y * s, L.logo_w * s);
   else draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state);
 
   if (out_eye_rect) *out_eye_rect = (Rect){ 0, 0, 0, 0 };
@@ -880,7 +884,7 @@ int renderer_damage(Renderer *r, int width, int height, int scale, bool draw_cur
   bool field_before = before->phase == PHASE_PASSWORD;
   bool field_after = after->phase == PHASE_PASSWORD;
 
-  if (!r->picture.width && (before->roll_level != after->roll_level ||
+  if (!La.picture && (before->roll_level != after->roll_level ||
       (after->roll_level > 0 && before->roll_step != after->roll_step))) {
     out[n++] = logo_box(&La, width, height);
   }
