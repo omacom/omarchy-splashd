@@ -879,6 +879,8 @@ static Layout scene_layout(Renderer *r, int width, int height, int scale, const 
       double fit = fmin(1.0, fmin(avail_w / p->width, avail_h / p->height));
       pw = (int)floor(p->width * fit * L.s + 1e-6);
       ph = (int)floor(p->height * fit * L.s + 1e-6);
+      if (pw < 1) pw = 1;
+      if (ph < 1) ph = 1;
     }
     L.picture = pw > 0 && ph > 0;
     if (L.picture) {
