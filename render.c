@@ -331,14 +331,121 @@ static void draw_logo(Canvas *cv, double x, double y, double w, double h, const 
   }
 }
 
-/* Every pixel as a square of whole device pixels */
-static void draw_picture(Canvas *cv, const SplashPicture *p, double x, double y, double w) {
-  double px = w / p->width;
-  for (int row = 0; row < p->height; row++) {
-    const uint8_t *line = p->pixels + row * p->width;
-    for (int start = 0, end; start < p->width; start = end) {
-      for (end = start + 1; end < p->width && line[end] == line[start]; end++) { }
-      fill_rect(cv, x + start * px, y + row * px, (end - start) * px, px, p->palette[line[start]], 1.0);
+static inline bool picture_is_pixel_art(const SplashPicture *p) {
+  return p->width <= PICTURE_PIXEL_MAX_WIDTH && p->height <= PICTURE_PIXEL_MAX_HEIGHT;
+}
+
+static inline Color sample_bilinear(const SplashPicture *p, double fx, double fy) {
+  if (fx < 0.0) fx = 0.0;
+  if (fy < 0.0) fy = 0.0;
+  int x0 = (int)fx, y0 = (int)fy;
+  int x1 = x0 + 1, y1 = y0 + 1;
+  if (x0 >= p->width - 1) { x0 = x1 = p->width - 1; fx = x0; }
+  if (y0 >= p->height - 1) { y0 = y1 = p->height - 1; fy = y0; }
+  double tx = fx - x0, ty = fy - y0;
+  Color c00 = p->pixels[(size_t)y0 * (size_t)p->width + (size_t)x0];
+  Color c10 = p->pixels[(size_t)y0 * (size_t)p->width + (size_t)x1];
+  Color c01 = p->pixels[(size_t)y1 * (size_t)p->width + (size_t)x0];
+  Color c11 = p->pixels[(size_t)y1 * (size_t)p->width + (size_t)x1];
+  double w00 = (1.0 - tx) * (1.0 - ty);
+  double w10 = tx * (1.0 - ty);
+  double w01 = (1.0 - tx) * ty;
+  double w11 = tx * ty;
+  return (Color){
+    .r = (uint8_t)lround(c00.r * w00 + c10.r * w10 + c01.r * w01 + c11.r * w11),
+    .g = (uint8_t)lround(c00.g * w00 + c10.g * w10 + c01.g * w01 + c11.g * w11),
+    .b = (uint8_t)lround(c00.b * w00 + c10.b * w10 + c01.b * w01 + c11.b * w11),
+  };
+}
+
+/* Pixel art is drawn in exact integer device-pixel squares; high-res pictures
+ * blit 1:1 at native size, box-filter when downscaling, and bilinear-filter
+ * when upscaling. */
+static void draw_picture(Canvas *cv, const SplashPicture *p, double x, double y, double w, double h) {
+  int dx0 = (int)lround(x), dy0 = (int)lround(y);
+  int dw = (int)lround(w), dh = (int)lround(h);
+  if (dw <= 0 || dh <= 0 || !p->pixels) return;
+
+  int cx0 = dx0 < cv->clip_x0 ? cv->clip_x0 : dx0;
+  int cy0 = dy0 < cv->clip_y0 ? cv->clip_y0 : dy0;
+  int cx1 = dx0 + dw > cv->clip_x1 ? cv->clip_x1 : dx0 + dw;
+  int cy1 = dy0 + dh > cv->clip_y1 ? cv->clip_y1 : dy0 + dh;
+  if (cx0 >= cx1 || cy0 >= cy1) return;
+
+  if (dw == p->width && dh == p->height) {
+    for (int py = cy0; py < cy1; py++) {
+      const Color *src = p->pixels + (size_t)(py - dy0) * (size_t)p->width;
+      uint32_t *dst = cv->px + (size_t)py * (size_t)cv->stride;
+      for (int px = cx0; px < cx1; px++) {
+        dst[px] = pack_xrgb(src[px - dx0]);
+      }
+    }
+    return;
+  }
+
+  if (picture_is_pixel_art(p)) {
+    for (int py = cy0; py < cy1; py++) {
+      int sy = (int)(((int64_t)(py - dy0) * p->height) / dh);
+      const Color *src = p->pixels + (size_t)sy * (size_t)p->width;
+      uint32_t *dst = cv->px + (size_t)py * (size_t)cv->stride;
+      for (int px = cx0; px < cx1; px++) {
+        int sx = (int)(((int64_t)(px - dx0) * p->width) / dw);
+        dst[px] = pack_xrgb(src[sx]);
+      }
+    }
+    return;
+  }
+
+  if (dw <= p->width && dh <= p->height) {
+    double scale_x = (double)p->width / (double)dw;
+    double scale_y = (double)p->height / (double)dh;
+    double inv_area = 1.0 / (scale_x * scale_y);
+    for (int py = cy0; py < cy1; py++) {
+      double fy0 = (double)(py - dy0) * scale_y;
+      double fy1 = fy0 + scale_y;
+      int sy0 = (int)floor(fy0);
+      int sy1 = (int)ceil(fy1);
+      if (sy0 < 0) sy0 = 0;
+      if (sy1 > p->height) sy1 = p->height;
+      uint32_t *dst = cv->px + (size_t)py * (size_t)cv->stride;
+      for (int px = cx0; px < cx1; px++) {
+        double fx0 = (double)(px - dx0) * scale_x;
+        double fx1 = fx0 + scale_x;
+        int sx0 = (int)floor(fx0);
+        int sx1 = (int)ceil(fx1);
+        if (sx0 < 0) sx0 = 0;
+        if (sx1 > p->width) sx1 = p->width;
+        double rr = 0.0, gg = 0.0, bb = 0.0;
+        for (int sy = sy0; sy < sy1; sy++) {
+          double wy = fmin(fy1, (double)(sy + 1)) - fmax(fy0, (double)sy);
+          const Color *src = p->pixels + (size_t)sy * (size_t)p->width;
+          for (int sx = sx0; sx < sx1; sx++) {
+            double wx = fmin(fx1, (double)(sx + 1)) - fmax(fx0, (double)sx);
+            double wt = wx * wy;
+            rr += src[sx].r * wt;
+            gg += src[sx].g * wt;
+            bb += src[sx].b * wt;
+          }
+        }
+        Color c = {
+          .r = (uint8_t)lround(clampd(rr * inv_area, 0.0, 255.0)),
+          .g = (uint8_t)lround(clampd(gg * inv_area, 0.0, 255.0)),
+          .b = (uint8_t)lround(clampd(bb * inv_area, 0.0, 255.0)),
+        };
+        dst[px] = pack_xrgb(c);
+      }
+    }
+    return;
+  }
+
+  double scale_x = (double)p->width / (double)dw;
+  double scale_y = (double)p->height / (double)dh;
+  for (int py = cy0; py < cy1; py++) {
+    double fy = ((double)(py - dy0) + 0.5) * scale_y - 0.5;
+    uint32_t *dst = cv->px + (size_t)py * (size_t)cv->stride;
+    for (int px = cx0; px < cx1; px++) {
+      double fx = ((double)(px - dx0) + 0.5) * scale_x - 0.5;
+      dst[px] = pack_xrgb(sample_bilinear(p, fx, fy));
     }
   }
 }
@@ -592,29 +699,135 @@ Renderer *renderer_create(const char *font_path) {
   return r;
 }
 
+static bool decode_qoi_picture(const uint8_t *buf, size_t len, SplashPicture *out) {
+  static const uint8_t trailer[8] = { 0, 0, 0, 0, 0, 0, 0, 1 };
+  if (len < 14 + 8) return false;
+  if (buf[0] != 'q' || buf[1] != 'o' || buf[2] != 'i' || buf[3] != 'f') return false;
+  uint32_t w = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | buf[7];
+  uint32_t h = ((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) | ((uint32_t)buf[10] << 8) | buf[11];
+  uint8_t channels = buf[12], colorspace = buf[13];
+  if (w == 0 || w > PICTURE_MAX_WIDTH || h == 0 || h > PICTURE_MAX_HEIGHT) return false;
+  if (channels != 3 || colorspace > 1) return false;
+  if (memcmp(buf + len - 8, trailer, 8) != 0) return false;
+
+  size_t count = (size_t)w * (size_t)h;
+  Color *pixels = malloc(count * sizeof(Color));
+  if (!pixels) return false;
+
+  uint8_t index[64][4];
+  memset(index, 0, sizeof(index));
+  uint8_t r = 0, g = 0, b = 0, a = 255;
+  size_t pos = 14, end = len - 8, px = 0;
+
+  while (px < count) {
+    if (pos >= end) { free(pixels); return false; }
+    uint8_t b1 = buf[pos++];
+    if (b1 == 0xfe) {
+      if (end - pos < 3) { free(pixels); return false; }
+      r = buf[pos++];
+      g = buf[pos++];
+      b = buf[pos++];
+    } else if (b1 == 0xff) {
+      free(pixels);
+      return false;
+    } else if ((b1 & 0xc0) == 0x00) {
+      r = index[b1][0];
+      g = index[b1][1];
+      b = index[b1][2];
+      a = index[b1][3];
+    } else if ((b1 & 0xc0) == 0x40) {
+      r = (uint8_t)(r + ((b1 >> 4) & 3) - 2);
+      g = (uint8_t)(g + ((b1 >> 2) & 3) - 2);
+      b = (uint8_t)(b + (b1 & 3) - 2);
+    } else if ((b1 & 0xc0) == 0x80) {
+      if (pos >= end) { free(pixels); return false; }
+      uint8_t b2 = buf[pos++];
+      int vg = (int)(b1 & 0x3f) - 32;
+      r = (uint8_t)(r + vg - 8 + ((b2 >> 4) & 0x0f));
+      g = (uint8_t)(g + vg);
+      b = (uint8_t)(b + vg - 8 + (b2 & 0x0f));
+    } else {
+      size_t run = (size_t)(b1 & 0x3f) + 1;
+      if (run > count - px) { free(pixels); return false; }
+      Color cur = { r, g, b };
+      for (size_t i = 0; i < run; i++) pixels[px++] = cur;
+      continue;
+    }
+
+    unsigned int hash = ((unsigned int)r * 3 + (unsigned int)g * 5 + (unsigned int)b * 7 + (unsigned int)a * 11) & 63;
+    index[hash][0] = r;
+    index[hash][1] = g;
+    index[hash][2] = b;
+    index[hash][3] = a;
+    pixels[px++] = (Color){ r, g, b };
+  }
+
+  if (pos != end) {
+    free(pixels);
+    return false;
+  }
+
+  out->width = (int)w;
+  out->height = (int)h;
+  out->pixels = pixels;
+  return true;
+}
+
+static bool decode_grid_picture(const uint8_t *buf, size_t len, SplashPicture *out) {
+  size_t header = 4 + PICTURE_COLORS * 3;
+  if (len <= header) return false;
+  int w = ((int)buf[0] << 8) | buf[1];
+  int h = ((int)buf[2] << 8) | buf[3];
+  if (w <= 0 || w > PICTURE_PIXEL_MAX_WIDTH || h <= 0 || h > PICTURE_PIXEL_MAX_HEIGHT) return false;
+  size_t count = (size_t)w * (size_t)h;
+  if (len != header + count) return false;
+
+  const uint8_t *pal = buf + 4;
+  const uint8_t *idx = buf + header;
+  for (size_t i = 0; i < count; i++) {
+    if (idx[i] >= PICTURE_COLORS) return false;
+  }
+
+  Color *pixels = malloc(count * sizeof(Color));
+  if (!pixels) return false;
+  for (size_t i = 0; i < count; i++) {
+    const uint8_t *c = pal + (size_t)idx[i] * 3;
+    pixels[i] = (Color){ c[0], c[1], c[2] };
+  }
+  out->width = w;
+  out->height = h;
+  out->pixels = pixels;
+  return true;
+}
+
 void renderer_load_picture(Renderer *r, const char *path) {
   SplashPicture *p = &r->picture;
+  free(p->pixels);
+  p->pixels = NULL;
   p->width = 0;
+  p->height = 0;
   FILE *f = path ? fopen(path, "rb") : NULL;
   if (!f) return;
 
-  uint8_t size[4];
-  if (fread(size, 1, sizeof(size), f) == sizeof(size) && fread(p->palette, 1, sizeof(p->palette), f) == sizeof(p->palette)) {
-    int width = size[0] << 8 | size[1], height = size[2] << 8 | size[3];
-    size_t count = (size_t)width * height;
-    bool good = width > 0 && width <= PICTURE_MAX_WIDTH && height > 0 && height <= PICTURE_MAX_HEIGHT &&
-                fread(p->pixels, 1, count, f) == count && fgetc(f) == EOF;
-    for (size_t i = 0; good && i < count; i++) good = p->pixels[i] < PICTURE_COLORS;
-    if (good) {
-      p->width = width;
-      p->height = height;
+  uint8_t *buf = malloc(PICTURE_MAX_BYTES + 1);
+  if (!buf) { fclose(f); return; }
+  size_t len = fread(buf, 1, PICTURE_MAX_BYTES + 1, f);
+  bool read_ok = !ferror(f) && len <= PICTURE_MAX_BYTES;
+  fclose(f);
+
+  if (read_ok && len >= 4) {
+    if (buf[0] == 'q' && buf[1] == 'o' && buf[2] == 'i' && buf[3] == 'f') {
+      decode_qoi_picture(buf, len, p);
+    } else {
+      decode_grid_picture(buf, len, p);
     }
   }
-  fclose(f);
+  free(buf);
 }
 
 void renderer_destroy(Renderer *r) {
   if (!r) return;
+  free(r->picture.pixels);
   if (r->has_font) FT_Done_Face(r->face);
   if (r->ft) FT_Done_FreeType(r->ft);
   free(r);
@@ -647,17 +860,35 @@ static Layout scene_layout(Renderer *r, int width, int height, int scale, const 
   L.logo_y = (L.lh - L.logo_h) * 0.5;
 
   const SplashPicture *p = &r->picture;
-  /* The largest whole step that leaves the field and the message room, or the
-   * wordmark on a display too small for any */
-  int step = p->width
-    ? (int)(fmin(fmin(960.0, L.lw - 80.0) / p->width, fmin(600.0, L.lh - 272.0) / p->height) * L.s + 1e-6)
-    : 0;
-  L.picture = step > 0;
-  if (L.picture) {
-    L.logo_w = p->width * step / L.s;
-    L.logo_h = p->height * step / L.s;
-    L.logo_x = floor((width - p->width * step) * 0.5) / L.s;
-    L.logo_y = floor((height - p->height * step) * 0.5) / L.s;
+  L.picture = false;
+  if (p->width > 0) {
+    double avail_w = fmin(960.0, L.lw - 80.0);
+    double avail_h = fmin(600.0, L.lh - 272.0);
+    int pw = 0, ph = 0;
+    if (picture_is_pixel_art(p)) {
+      /* The largest whole step that leaves the field and the message room, or
+       * the wordmark on a display too small for any */
+      int step = (int)(fmin(avail_w / p->width, avail_h / p->height) * L.s + 1e-6);
+      if (step > 0) {
+        pw = p->width * step;
+        ph = p->height * step;
+      }
+    } else if (avail_w > 0.0 && avail_h > 0.0) {
+      /* High-res picture: fit smoothly into the 960x600 logical box without
+       * upscaling beyond 1x logical pixels */
+      double fit = fmin(1.0, fmin(avail_w / p->width, avail_h / p->height));
+      pw = (int)floor(p->width * fit * L.s + 1e-6);
+      ph = (int)floor(p->height * fit * L.s + 1e-6);
+      if (pw < 1) pw = 1;
+      if (ph < 1) ph = 1;
+    }
+    L.picture = pw > 0 && ph > 0;
+    if (L.picture) {
+      L.logo_w = pw / L.s;
+      L.logo_h = ph / L.s;
+      L.logo_x = floor((width - pw) * 0.5) / L.s;
+      L.logo_y = floor((height - ph) * 0.5) / L.s;
+    }
   }
 
   /* Password field coordinates (shared with the message) */
@@ -707,7 +938,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   double field_x = L.field_x, field_y = L.field_y, field_w = L.field_w, field_h = L.field_h;
 
   /* Logo */
-  if (L.picture) draw_picture(&cv, &r->picture, L.logo_x * s, L.logo_y * s, L.logo_w * s);
+  if (L.picture) draw_picture(&cv, &r->picture, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s);
   else draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state);
 
   if (out_eye_rect) *out_eye_rect = (Rect){ 0, 0, 0, 0 };
