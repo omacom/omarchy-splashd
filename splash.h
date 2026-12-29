@@ -41,15 +41,19 @@ typedef struct {
   Color error;
 } SplashColors;
 
-/* A theme's picture in the wordmark's place: big-endian width and height, 16 colors, and a byte a pixel */
-#define PICTURE_MAX_WIDTH 320
-#define PICTURE_MAX_HEIGHT 200
+/* A theme's picture in the wordmark's place: either a 16-color pixel-art grid
+ * (up to 320x200, enlarged in whole steps) or an RGB QOI image (up to 1920x1200,
+ * smoothly scaled into the 960x600 logical box). */
+#define PICTURE_PIXEL_MAX_WIDTH 320
+#define PICTURE_PIXEL_MAX_HEIGHT 200
 #define PICTURE_COLORS 16
+#define PICTURE_MAX_WIDTH 1920
+#define PICTURE_MAX_HEIGHT 1200
+#define PICTURE_MAX_BYTES (512 * 1024)
 
 typedef struct {
   int width, height; /* 0 without one */
-  Color palette[PICTURE_COLORS];
-  uint8_t pixels[PICTURE_MAX_WIDTH * PICTURE_MAX_HEIGHT];
+  Color *pixels;     /* width * height RGB pixels, heap-allocated */
 } SplashPicture;
 
 typedef struct {
