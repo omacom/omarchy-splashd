@@ -43,17 +43,22 @@ typedef struct {
 
 /* A theme's picture in the wordmark's place: either a 16-color pixel-art grid
  * (up to 320x200, enlarged in whole steps) or an RGB QOI image (up to 1920x1200,
- * smoothly scaled into the 960x600 logical box). */
+ * smoothly scaled into the 960x600 logical box). More of the same kind and size
+ * right after it are its next frames, played where the wordmark's bars roll. */
 #define PICTURE_PIXEL_MAX_WIDTH 320
 #define PICTURE_PIXEL_MAX_HEIGHT 200
 #define PICTURE_COLORS 16
 #define PICTURE_MAX_WIDTH 1920
 #define PICTURE_MAX_HEIGHT 1200
 #define PICTURE_MAX_BYTES (512 * 1024)
+#define PICTURE_MAX_FRAMES 16
+#define PICTURE_MAX_PIXELS (8 * 1024 * 1024) /* in all frames */
+#define PICTURE_FRAME_STEPS 2 /* roll steps a frame shows for */
 
 typedef struct {
   int width, height; /* 0 without one */
-  Color *pixels;     /* width * height RGB pixels, heap-allocated */
+  int frames;
+  Color *pixels;     /* width * height RGB pixels a frame, heap-allocated */
 } SplashPicture;
 
 typedef struct {
@@ -87,6 +92,7 @@ typedef struct {
   /* The wordmark's rolling bars, which play while the drive unlocks and boots */
   int roll_step;  /* 0 to ROLL_STEPS - 1 */
   int roll_level; /* 0 (the wordmark at rest) to ROLL_LEVEL_MAX */
+  int picture_frame; /* counts up while they roll, and 0 (the picture at rest) once they settle */
 
   /* Boot hook message */
   char message[MAX_MESSAGE_BYTES];
