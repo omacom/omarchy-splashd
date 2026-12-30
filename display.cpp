@@ -148,9 +148,14 @@ void Display::add_output(CSharedPointer<IOutput> aq) {
   /* As Hyprland, leave VR headsets alone */
   if (aq->nonDesktop) return;
 
-  auto mode = aq->preferredMode();
-  if (!mode && !aq->modes.empty()) mode = aq->modes.front();
-  if (!mode) {
+  auto out = std::make_unique<Output>();
+  Output *o = out.get();
+  out->aq = aq;
+  if (auto preferred = aq->preferredMode()) out->modes.push_back(preferred);
+  for (const auto &mode : aq->modes) {
+    if (!std::ranges::contains(out->modes, mode)) out->modes.push_back(mode);
+  }
+  if (out->modes.empty()) {
     fprintf(stderr, "omarchy-splashd: %s has no modes\n", aq->name.c_str());
     return;
   }
@@ -160,30 +165,14 @@ void Display::add_output(CSharedPointer<IOutput> aq) {
     return;
   }
 
-  auto opts = aq->swapchain->currentOptions();
-  opts.length = 2;
-  opts.size = mode->pixelSize;
-  opts.format = DRM_FORMAT_XRGB8888;
-  if (!aq->swapchain->reconfigure(opts)) {
-    fprintf(stderr, "omarchy-splashd: no buffers for %s\n", aq->name.c_str());
-    return;
-  }
+  if (!use_mode(*out, 0)) return;
 
   /* Hyprland's defaults, 8 bpc SDR without VRR, so that it takes the displays over without a modeset */
   aq->state->setEnabled(true);
-  aq->state->setMode(mode);
   aq->state->setFormat(DRM_FORMAT_XRGB8888);
   aq->state->setMaxBpc(8);
 
-  auto out = std::make_unique<Output>();
-  Output *o = out.get();
-  out->aq = aq;
-  out->scale = pick_scale(aq->physicalSize, mode->pixelSize, forced_scale);
   out->internal = aq->name.starts_with("eDP-") || aq->name.starts_with("DSI-") || aq->name.starts_with("LVDS-");
-  out->pixel_w = (int)mode->pixelSize.x;
-  out->pixel_h = (int)mode->pixelSize.y;
-  out->logical_w = mode->pixelSize.x / out->scale;
-  out->logical_h = mode->pixelSize.y / out->scale;
   out->listeners.push_back(aq->events.frame.listen([this, o] { draw_output(*o); }));
   out->listeners.push_back(aq->events.present.listen([o](const IOutput::SPresentEvent &e) {
     if (e.presented && (e.flags & IOutput::AQ_OUTPUT_PRESENT_HW_COMPLETION)) o->frame_presented();
@@ -205,8 +194,7 @@ void Display::add_output(CSharedPointer<IOutput> aq) {
   }));
   outputs.push_back(std::move(out));
 
-  Box all = { 0, 0, o->pixel_w, o->pixel_h };
-  damage(*o, &all, 1);
+  damage_whole(*o);
 }
 
 /* What each display keeps of what its last frames changed: more than its swapchain's buffers */
@@ -247,15 +235,22 @@ void Display::draw_output(Output &out) {
   out.aq->state->setBuffer(buf);
   out.aq->state->addDamage(out.pending);
   bool ok = out.aq->commit();
-  out.tried = true;
   if (!ok) {
     /* A legacy modeset can change scanout before its page flip fails. */
     out.displayed_revealed |= revealed;
     swapchain->rollback();
-    if (!out.lit) {
-      /* A display may be holding resources this mode needs; don't retry on every redraw. */
+    if (!out.lit && use_mode(out, out.mode + 1)) {
+      /* e.g. a tiled display's whole mode with too few CRTCs free for its tiles */
+      const auto &mode = out.modes[out.mode];
+      fprintf(stderr, "omarchy-splashd: %s refused a mode; trying %.0fx%.0f@%.2fHz\n", out.aq->name.c_str(), mode->pixelSize.x, mode->pixelSize.y,
+              mode->refreshRate / 1000.0);
+      out.tried = false;
+      damage_whole(out);
+    } else if (!out.lit) {
+      /* A display may be holding resources these modes need; don't retry on every redraw. */
+      out.tried = true;
       out.refused = true;
-      fprintf(stderr, "omarchy-splashd: %s refused its mode; trying again after a hotplug or once another display goes\n", out.aq->name.c_str());
+      fprintf(stderr, "omarchy-splashd: %s refused its modes; trying again after a hotplug or once another display goes\n", out.aq->name.c_str());
     } else if (!out.commit_retried) {
       out.commit_retried = true;
       out.aq->scheduleFrame(IOutput::AQ_SCHEDULE_NEEDS_FRAME);
@@ -273,6 +268,7 @@ void Display::draw_output(Output &out) {
   if (out.history.size() > DAMAGE_HISTORY) out.history.pop_front();
   out.pending = CRegion{};
   out.frames++;
+  out.tried = true;
   out.lit = true;
   if (!pointer_target) pointer_target = &out;
 
@@ -289,22 +285,53 @@ void Display::damage(Output &out, const Box *boxes, int count, bool schedule) {
   if (schedule && !out.pending.empty() && !out.refused) out.aq->scheduleFrame(IOutput::AQ_SCHEDULE_NEEDS_FRAME);
 }
 
-/* The refused frame stays pending, so it can be committed on the next frame. */
+/* From the preferred mode again, which what went may have freed resources for */
 void Display::retry_refused() {
   for (const auto &out : outputs) {
-    if (!out->refused) continue;
+    if (!out->refused || !use_mode(*out, 0)) continue;
 
     out->refused = false;
     out->tried = false;
-    out->aq->scheduleFrame(IOutput::AQ_SCHEDULE_NEEDS_FRAME);
+    damage_whole(*out);
   }
 }
 
-void Display::damage_all() {
-  for (const auto &out : outputs) {
-    Box all = { 0, 0, out->pixel_w, out->pixel_h };
-    damage(*out, &all, 1);
+/* Sets out up in the first of its modes from from on that it gets buffers for, before it shows a frame, so with no
+ * damage history yet. What it drew fits no other size. */
+bool Display::use_mode(Output &out, size_t from) {
+  for (size_t i = from; i < out.modes.size(); i++) {
+    const auto &mode = out.modes[i];
+    auto opts = out.aq->swapchain->currentOptions();
+    opts.length = 2;
+    opts.size = mode->pixelSize;
+    opts.format = DRM_FORMAT_XRGB8888;
+    if (!out.aq->swapchain->reconfigure(opts)) {
+      fprintf(stderr, "omarchy-splashd: no buffers for %s in %.0fx%.0f\n", out.aq->name.c_str(), mode->pixelSize.x, mode->pixelSize.y);
+      continue;
+    }
+
+    out.aq->state->setMode(mode);
+    out.aq->state->clearDamage();
+    out.mode = i;
+    out.scale = pick_scale(out.aq->physicalSize, mode->pixelSize, forced_scale);
+    out.pixel_w = (int)mode->pixelSize.x;
+    out.pixel_h = (int)mode->pixelSize.y;
+    out.logical_w = mode->pixelSize.x / out.scale;
+    out.logical_h = mode->pixelSize.y / out.scale;
+    out.pending = CRegion{};
+    return true;
   }
+
+  return false;
+}
+
+void Display::damage_all() {
+  for (const auto &out : outputs) damage_whole(*out);
+}
+
+void Display::damage_whole(Output &out) {
+  Box all = { 0, 0, out.pixel_w, out.pixel_h };
+  damage(out, &all, 1);
 }
 
 const std::vector<CSharedPointer<SPollFD>> &Display::poll_fds() {
