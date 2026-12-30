@@ -43,7 +43,7 @@ typedef struct {
 
 /* A theme's picture in the wordmark's place: either a 16-color pixel-art grid
  * (up to 320x200, enlarged in whole steps) or an RGB QOI image (up to 1920x1200,
- * smoothly scaled into the 960x600 logical box). More of the same kind and size
+ * smoothly scaled into the 960x600 logical box). More of the same size
  * right after it are its next frames, played where the wordmark's bars roll. */
 #define PICTURE_PIXEL_MAX_WIDTH 320
 #define PICTURE_PIXEL_MAX_HEIGHT 200
