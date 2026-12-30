@@ -20,9 +20,13 @@ struct Output {
   double logical_w = 0, logical_h = 0;
   Rect eye_rect = {}, layout_rect = {};
 
-  bool tried = false;    /* attempted its first commit */
+  /* The modes to try as Hyprland's "preferred" does: the preferred one, then the others as listed */
+  std::vector<Hyprutils::Memory::CSharedPointer<Aquamarine::SOutputMode>> modes;
+  size_t mode = 0;
+
+  bool tried = false;    /* got as far as it can with its first frame: lit, or out of modes or buffers */
   bool lit = false;      /* a commit succeeded */
-  bool refused = false;  /* its mode was refused, and it waits for a hotplug or another display to go */
+  bool refused = false;  /* its modes were refused, and it waits for a hotplug or another display to go */
   bool commit_retried = false; /* queued one retry after a commit failure while lit */
 
   /* A flip accepted by KMS may not have replaced the displayed frame yet. */
@@ -87,9 +91,9 @@ class Display {
   bool poll_fds_stale() const { return fds_stale; }
 
   bool ready() const;         /* some display shows a frame */
-  bool first_frames() const;  /* every display tried its first frame */
+  bool first_frames() const;  /* every display got as far as it can with its first frame */
   bool idle() const;          /* every lit display shows what it was last damaged to */
-  bool init_failed() const;   /* no displays left, or all failed their first frame */
+  bool init_failed() const;   /* no displays left, or none lit after all they could try */
   bool any_revealed() const;  /* a displayed or queued frame may reveal the password */
   const Output *pointer_output() const { return pointer_target; }
 
@@ -108,6 +112,8 @@ class Display {
 
   void add_output(Hyprutils::Memory::CSharedPointer<Aquamarine::IOutput> aq);
   void draw_output(Output &out);
+  bool use_mode(Output &out, size_t from);
+  void damage_whole(Output &out);
   void retry_refused();
 
   int forced_scale;
