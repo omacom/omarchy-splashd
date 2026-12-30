@@ -361,7 +361,11 @@ static inline Color sample_bilinear(const SplashPicture *p, double fx, double fy
 /* Pixel art is drawn in exact integer device-pixel squares; high-res pictures
  * blit 1:1 at native size, box-filter when downscaling, and bilinear-filter
  * when upscaling. */
-static void draw_picture(Canvas *cv, const SplashPicture *p, double x, double y, double w, double h) {
+static void draw_picture(Canvas *cv, const SplashPicture *picture, int frame, double x, double y, double w, double h) {
+  SplashPicture shown = *picture;
+  const SplashPicture *p = &shown;
+  if (shown.pixels) shown.pixels += (size_t)(frame % shown.frames) * (size_t)shown.width * (size_t)shown.height;
+
   int dx0 = (int)lround(x), dy0 = (int)lround(y);
   int dw = (int)lround(w), dh = (int)lround(h);
   if (dw <= 0 || dh <= 0 || !p->pixels) return;
@@ -699,20 +703,37 @@ Renderer *renderer_create(const char *font_path) {
   return r;
 }
 
-static bool decode_qoi_picture(const uint8_t *buf, size_t len, SplashPicture *out) {
+/* Adds a decoded frame, which has to be of the size of those before it */
+static bool add_frame(SplashPicture *p, int width, int height, Color *pixels) {
+  size_t count = (size_t)width * (size_t)height;
+  bool fits = p->frames == 0 || (p->width == width && p->height == height);
+  fits = fits && p->frames < PICTURE_MAX_FRAMES && (size_t)(p->frames + 1) * count <= PICTURE_MAX_PIXELS;
+  Color *all = fits ? realloc(p->pixels, (size_t)(p->frames + 1) * count * sizeof(Color)) : NULL;
+  if (all) {
+    memcpy(all + (size_t)p->frames * count, pixels, count * sizeof(Color));
+    p->width = width;
+    p->height = height;
+    p->pixels = all;
+    p->frames++;
+  }
+  free(pixels);
+  return all != NULL;
+}
+
+/* Both decode one frame at the start of buf: the bytes it takes, or 0 for anything off */
+static size_t decode_qoi_frame(const uint8_t *buf, size_t len, SplashPicture *out) {
   static const uint8_t trailer[8] = { 0, 0, 0, 0, 0, 0, 0, 1 };
-  if (len < 14 + 8) return false;
-  if (buf[0] != 'q' || buf[1] != 'o' || buf[2] != 'i' || buf[3] != 'f') return false;
+  if (len < 14 + 8) return 0;
+  if (buf[0] != 'q' || buf[1] != 'o' || buf[2] != 'i' || buf[3] != 'f') return 0;
   uint32_t w = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | buf[7];
   uint32_t h = ((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) | ((uint32_t)buf[10] << 8) | buf[11];
   uint8_t channels = buf[12], colorspace = buf[13];
-  if (w == 0 || w > PICTURE_MAX_WIDTH || h == 0 || h > PICTURE_MAX_HEIGHT) return false;
-  if (channels != 3 || colorspace > 1) return false;
-  if (memcmp(buf + len - 8, trailer, 8) != 0) return false;
+  if (w == 0 || w > PICTURE_MAX_WIDTH || h == 0 || h > PICTURE_MAX_HEIGHT) return 0;
+  if (channels != 3 || colorspace > 1) return 0;
 
   size_t count = (size_t)w * (size_t)h;
   Color *pixels = malloc(count * sizeof(Color));
-  if (!pixels) return false;
+  if (!pixels) return 0;
 
   uint8_t index[64][4];
   memset(index, 0, sizeof(index));
@@ -720,16 +741,16 @@ static bool decode_qoi_picture(const uint8_t *buf, size_t len, SplashPicture *ou
   size_t pos = 14, end = len - 8, px = 0;
 
   while (px < count) {
-    if (pos >= end) { free(pixels); return false; }
+    if (pos >= end) { free(pixels); return 0; }
     uint8_t b1 = buf[pos++];
     if (b1 == 0xfe) {
-      if (end - pos < 3) { free(pixels); return false; }
+      if (end - pos < 3) { free(pixels); return 0; }
       r = buf[pos++];
       g = buf[pos++];
       b = buf[pos++];
     } else if (b1 == 0xff) {
       free(pixels);
-      return false;
+      return 0;
     } else if ((b1 & 0xc0) == 0x00) {
       r = index[b1][0];
       g = index[b1][1];
@@ -740,7 +761,7 @@ static bool decode_qoi_picture(const uint8_t *buf, size_t len, SplashPicture *ou
       g = (uint8_t)(g + ((b1 >> 2) & 3) - 2);
       b = (uint8_t)(b + (b1 & 3) - 2);
     } else if ((b1 & 0xc0) == 0x80) {
-      if (pos >= end) { free(pixels); return false; }
+      if (pos >= end) { free(pixels); return 0; }
       uint8_t b2 = buf[pos++];
       int vg = (int)(b1 & 0x3f) - 32;
       r = (uint8_t)(r + vg - 8 + ((b2 >> 4) & 0x0f));
@@ -748,7 +769,7 @@ static bool decode_qoi_picture(const uint8_t *buf, size_t len, SplashPicture *ou
       b = (uint8_t)(b + vg - 8 + (b2 & 0x0f));
     } else {
       size_t run = (size_t)(b1 & 0x3f) + 1;
-      if (run > count - px) { free(pixels); return false; }
+      if (run > count - px) { free(pixels); return 0; }
       Color cur = { r, g, b };
       for (size_t i = 0; i < run; i++) pixels[px++] = cur;
       continue;
@@ -762,50 +783,45 @@ static bool decode_qoi_picture(const uint8_t *buf, size_t len, SplashPicture *ou
     pixels[px++] = (Color){ r, g, b };
   }
 
-  if (pos != end) {
+  if (memcmp(buf + pos, trailer, 8) != 0) {
     free(pixels);
-    return false;
+    return 0;
   }
-
-  out->width = (int)w;
-  out->height = (int)h;
-  out->pixels = pixels;
-  return true;
+  return add_frame(out, (int)w, (int)h, pixels) ? pos + 8 : 0;
 }
 
-static bool decode_grid_picture(const uint8_t *buf, size_t len, SplashPicture *out) {
+static size_t decode_grid_frame(const uint8_t *buf, size_t len, SplashPicture *out) {
   size_t header = 4 + PICTURE_COLORS * 3;
-  if (len <= header) return false;
+  if (len <= header) return 0;
   int w = ((int)buf[0] << 8) | buf[1];
   int h = ((int)buf[2] << 8) | buf[3];
-  if (w <= 0 || w > PICTURE_PIXEL_MAX_WIDTH || h <= 0 || h > PICTURE_PIXEL_MAX_HEIGHT) return false;
+  if (w <= 0 || w > PICTURE_PIXEL_MAX_WIDTH || h <= 0 || h > PICTURE_PIXEL_MAX_HEIGHT) return 0;
   size_t count = (size_t)w * (size_t)h;
-  if (len != header + count) return false;
+  if (len < header + count) return 0;
 
   const uint8_t *pal = buf + 4;
   const uint8_t *idx = buf + header;
   for (size_t i = 0; i < count; i++) {
-    if (idx[i] >= PICTURE_COLORS) return false;
+    if (idx[i] >= PICTURE_COLORS) return 0;
   }
 
   Color *pixels = malloc(count * sizeof(Color));
-  if (!pixels) return false;
+  if (!pixels) return 0;
   for (size_t i = 0; i < count; i++) {
     const uint8_t *c = pal + (size_t)idx[i] * 3;
     pixels[i] = (Color){ c[0], c[1], c[2] };
   }
-  out->width = w;
-  out->height = h;
-  out->pixels = pixels;
-  return true;
+  return add_frame(out, w, h, pixels) ? header + count : 0;
+}
+
+static void drop_picture(SplashPicture *p) {
+  free(p->pixels);
+  *p = (SplashPicture){ 0 };
 }
 
 void renderer_load_picture(Renderer *r, const char *path) {
   SplashPicture *p = &r->picture;
-  free(p->pixels);
-  p->pixels = NULL;
-  p->width = 0;
-  p->height = 0;
+  drop_picture(p);
   FILE *f = path ? fopen(path, "rb") : NULL;
   if (!f) return;
 
@@ -815,12 +831,15 @@ void renderer_load_picture(Renderer *r, const char *path) {
   bool read_ok = !ferror(f) && len <= PICTURE_MAX_BYTES;
   fclose(f);
 
-  if (read_ok && len >= 4) {
-    if (buf[0] == 'q' && buf[1] == 'o' && buf[2] == 'i' && buf[3] == 'f') {
-      decode_qoi_picture(buf, len, p);
-    } else {
-      decode_grid_picture(buf, len, p);
+  size_t pos = 0;
+  while (read_ok && pos < len) {
+    bool qoi = len - pos >= 4 && memcmp(buf + pos, "qoif", 4) == 0;
+    size_t taken = qoi ? decode_qoi_frame(buf + pos, len - pos, p) : decode_grid_frame(buf + pos, len - pos, p);
+    if (taken == 0) {
+      drop_picture(p);
+      break;
     }
+    pos += taken;
   }
   free(buf);
 }
@@ -938,7 +957,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   double field_x = L.field_x, field_y = L.field_y, field_w = L.field_w, field_h = L.field_h;
 
   /* Logo */
-  if (L.picture) draw_picture(&cv, &r->picture, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s);
+  if (L.picture) draw_picture(&cv, &r->picture, state->picture_frame, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s);
   else draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state);
 
   if (out_eye_rect) *out_eye_rect = (Rect){ 0, 0, 0, 0 };
@@ -1115,8 +1134,10 @@ int renderer_damage(Renderer *r, int width, int height, int scale, bool draw_cur
   bool field_before = before->phase == PHASE_PASSWORD;
   bool field_after = after->phase == PHASE_PASSWORD;
 
-  if (!La.picture && (before->roll_level != after->roll_level ||
-      (after->roll_level > 0 && before->roll_step != after->roll_step))) {
+  int frames = r->picture.frames;
+  if (La.picture ? before->picture_frame % frames != after->picture_frame % frames
+                 : before->roll_level != after->roll_level ||
+                   (after->roll_level > 0 && before->roll_step != after->roll_step)) {
     out[n++] = logo_box(&La, width, height);
   }
 

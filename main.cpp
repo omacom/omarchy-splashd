@@ -671,10 +671,13 @@ class App final : public InputHandler {
     if (elapsed < (uint64_t)roll_fade_ms) {
       level = roll_fade_from + (roll_target - roll_fade_from) * (int)elapsed / roll_fade_ms;
     }
-    int step = (int)((now - roll_start_ms) / ROLL_STEP_MS % ROLL_STEPS);
-    if (level != ui.roll_level || step != ui.roll_step) dirty = true;
+    uint64_t steps = (now - roll_start_ms) / ROLL_STEP_MS;
+    int step = (int)(steps % ROLL_STEPS);
+    int frame = roll_target > 0 ? (int)(steps / PICTURE_FRAME_STEPS) : 0;
+    if (level != ui.roll_level || step != ui.roll_step || frame != ui.picture_frame) dirty = true;
     ui.roll_level = level;
     ui.roll_step = step;
+    ui.picture_frame = frame;
 
     bool fading = elapsed < (uint64_t)roll_fade_ms;
     if (!fading && roll_target == 0) roll_start_ms = 0;
@@ -842,6 +845,7 @@ static int run_preview(int argc, char **argv) {
   if (flash) ui.layout_flash_start_ms = 900;
   if (roll_ms >= 0) {
     ui.roll_step = roll_ms / ROLL_STEP_MS % ROLL_STEPS;
+    ui.picture_frame = roll_ms / ROLL_STEP_MS / PICTURE_FRAME_STEPS;
     ui.roll_level = std::min(roll_ms, ROLL_FADE_MS) * ROLL_LEVEL_MAX / ROLL_FADE_MS;
   }
   if (cursor) {
