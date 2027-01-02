@@ -52,6 +52,7 @@ class Input {
 
   struct Device {
     Hyprutils::Memory::CWeakPointer<Aquamarine::IKeyboard> keyboard; /* for LEDs */
+    std::vector<uint32_t> pressed_keys; /* evdev codes held on this keyboard */
     std::vector<Hyprutils::Signal::CHyprSignalListener> listeners;
   };
 
@@ -59,8 +60,10 @@ class Input {
   void add_pointer(Hyprutils::Memory::CSharedPointer<Aquamarine::IPointer> pointer);
   void add_touch(Hyprutils::Memory::CSharedPointer<Aquamarine::ITouch> touch);
   void remove_device(const Device *device);
-  void on_key(uint32_t evdev_code, bool pressed);
-  void handle_key_action(uint32_t xkb_kc, bool is_repeat);
+  void remove_keyboard(const Device *device);
+  bool key_held(uint32_t evdev_code) const;
+  void on_key(Device *device, uint32_t evdev_code, bool pressed);
+  void handle_key_action(const Device *device, uint32_t xkb_kc, bool is_repeat);
   void sync_keyboard_leds();
   bool field_visible() const { return ui.phase == PHASE_PASSWORD; }
 
@@ -77,8 +80,10 @@ class Input {
   std::vector<Hyprutils::Signal::CHyprSignalListener> backend_listeners;
 
   bool repeat_active = false;
+  const Device *repeat_device = nullptr;
   uint32_t repeat_keycode = 0;
   uint64_t repeat_next_ms = 0;
   bool alt_f8_held = false;
+  const Device *alt_f8_device = nullptr;
   uint32_t alt_f8_keycode = 0;
 };
