@@ -109,23 +109,56 @@ void Input::remove_device(const Device *device) {
   std::erase_if(devices, [device](const auto &d) { return d.get() == device; });
 }
 
+bool Input::key_held(uint32_t evdev_code) const {
+  return std::ranges::any_of(devices, [evdev_code](const auto &d) {
+    return std::ranges::contains(d->pressed_keys, evdev_code);
+  });
+}
+
+/* Remove the keyboard first so LED sync never touches the dying device, then
+ * release keys no surviving keyboard still holds. */
+void Input::remove_keyboard(const Device *device) {
+  std::vector<uint32_t> held;
+  auto it = std::ranges::find_if(devices, [device](const auto &d) { return d.get() == device; });
+  if (it != devices.end()) {
+    held = std::move((*it)->pressed_keys);
+    devices.erase(it);
+  }
+
+  bool leds_changed = false;
+  for (uint32_t evdev_code : held) {
+    if (!key_held(evdev_code)) {
+      if (xkb_state_update_key(state, evdev_code + 8, XKB_KEY_UP) & XKB_STATE_LEDS) {
+        leds_changed = true;
+      }
+    }
+  }
+
+  if (repeat_active && repeat_device == device) {
+    repeat_active = false;
+    repeat_device = nullptr;
+  }
+
+  bool drop_reveal = alt_f8_held && alt_f8_device == device;
+  if (drop_reveal) {
+    alt_f8_held = false;
+    alt_f8_device = nullptr;
+    alt_f8_keycode = 0;
+  }
+
+  if (leds_changed) sync_keyboard_leds();
+  if (drop_reveal) handler.on_hold_reveal(false);
+}
+
 void Input::add_keyboard(CSharedPointer<Aquamarine::IKeyboard> keyboard) {
   auto dev = std::make_unique<Device>();
   Device *d = dev.get();
   d->keyboard = keyboard;
-  d->listeners.push_back(keyboard->events.key.listen([this](const Aquamarine::IKeyboard::SKeyEvent &e) {
-    on_key(e.key, e.pressed);
+  d->listeners.push_back(keyboard->events.key.listen([this, d](const Aquamarine::IKeyboard::SKeyEvent &e) {
+    on_key(d, e.key, e.pressed);
   }));
   d->listeners.push_back(keyboard->events.destroy.listen([this, d] {
-    remove_device(d);
-    if (std::ranges::any_of(devices, [](const auto &o) { return !!o->keyboard; })) return;
-    /* No key can come up any more */
-    repeat_active = false;
-    if (alt_f8_held) {
-      alt_f8_held = false;
-      alt_f8_keycode = 0;
-      handler.on_hold_reveal(false);
-    }
+    remove_keyboard(d);
   }));
   keyboard->updateLEDs(compute_leds(state));
   devices.push_back(std::move(dev));
@@ -189,7 +222,7 @@ static bool has_printable_text(const char *s) {
   return false;
 }
 
-void Input::handle_key_action(uint32_t xkb_kc, bool is_repeat) {
+void Input::handle_key_action(const Device *device, uint32_t xkb_kc, bool is_repeat) {
   xkb_keysym_t sym = xkb_state_key_get_one_sym(state, xkb_kc);
   bool ctrl = xkb_state_mod_name_is_active(state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
   bool alt = xkb_state_mod_name_is_active(state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0;
@@ -214,6 +247,7 @@ void Input::handle_key_action(uint32_t xkb_kc, bool is_repeat) {
   if (sym == XKB_KEY_F8 && alt) {
     if (!is_repeat && field) {
       alt_f8_held = true;
+      alt_f8_device = device;
       alt_f8_keycode = xkb_kc;
       handler.on_hold_reveal(true);
     }
@@ -292,7 +326,7 @@ void Input::handle_key_action(uint32_t xkb_kc, bool is_repeat) {
   if (has_printable_text(buf)) handler.on_append(buf);
 }
 
-void Input::on_key(uint32_t evdev_code, bool pressed) {
+void Input::on_key(Device *device, uint32_t evdev_code, bool pressed) {
   uint32_t xkb_kc = evdev_code + 8;
 
   if (evdev_code == KEY_POWER) {
@@ -301,22 +335,35 @@ void Input::on_key(uint32_t evdev_code, bool pressed) {
   }
 
   if (pressed) {
-    xkb_state_component changed = xkb_state_update_key(state, xkb_kc, XKB_KEY_DOWN);
-    if (changed & XKB_STATE_LEDS) sync_keyboard_leds();
-    handle_key_action(xkb_kc, false);
+    if (std::ranges::contains(device->pressed_keys, evdev_code)) return;
+    bool already_held = key_held(evdev_code);
+    device->pressed_keys.push_back(evdev_code);
+    if (!already_held) {
+      xkb_state_component changed = xkb_state_update_key(state, xkb_kc, XKB_KEY_DOWN);
+      if (changed & XKB_STATE_LEDS) sync_keyboard_leds();
+    }
+    handle_key_action(device, xkb_kc, false);
     if (xkb_keymap_key_repeats(keymap, xkb_kc)) {
       repeat_active = true;
+      repeat_device = device;
       repeat_keycode = xkb_kc;
       repeat_next_ms = now_ms() + REPEAT_DELAY_MS;
     }
     return;
   }
 
-  xkb_state_component changed = xkb_state_update_key(state, xkb_kc, XKB_KEY_UP);
-  if (changed & XKB_STATE_LEDS) sync_keyboard_leds();
-  if (repeat_active && repeat_keycode == xkb_kc) repeat_active = false;
-  if (alt_f8_held && xkb_kc == alt_f8_keycode) {
+  if (std::erase(device->pressed_keys, evdev_code) == 0) return;
+  if (!key_held(evdev_code)) {
+    xkb_state_component changed = xkb_state_update_key(state, xkb_kc, XKB_KEY_UP);
+    if (changed & XKB_STATE_LEDS) sync_keyboard_leds();
+  }
+  if (repeat_active && repeat_device == device && repeat_keycode == xkb_kc) {
+    repeat_active = false;
+    repeat_device = nullptr;
+  }
+  if (alt_f8_held && alt_f8_device == device && xkb_kc == alt_f8_keycode) {
     alt_f8_held = false;
+    alt_f8_device = nullptr;
     alt_f8_keycode = 0;
     handler.on_hold_reveal(false);
   }
@@ -329,5 +376,5 @@ uint64_t Input::next_repeat_ms() const {
 void Input::handle_repeat(uint64_t now) {
   if (!repeat_active || now < repeat_next_ms) return;
   repeat_next_ms = now + REPEAT_INTERVAL_MS;
-  handle_key_action(repeat_keycode, true);
+  handle_key_action(repeat_device, repeat_keycode, true);
 }
